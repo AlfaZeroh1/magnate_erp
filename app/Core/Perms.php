@@ -13,7 +13,7 @@ final class Perms
         'view' => 'View', 'create' => 'Create', 'edit' => 'Edit', 'delete' => 'Delete',
         'confirm' => 'Farm confirm', 'receive' => 'Delivery check', 'pack' => 'Packing',
         'invoice' => 'Invoice', 'reopen' => 'Re-open / cancel', 'void' => 'Void',
-        'financial' => 'Financial figures',
+        'financial' => 'Financial figures', 'credit' => 'Credit notes',
     ];
 
     public static function registry(): array
@@ -24,7 +24,7 @@ final class Perms
                 'dashboard'      => ['Dashboard', ['view']],
                 'orders'         => ['Orders', ['view', 'create', 'edit', 'delete', 'confirm', 'receive', 'pack', 'invoice', 'reopen']],
                 'packing'        => ['Packing Lists', ['view', 'edit']],
-                'invoices'       => ['Invoices', ['view', 'void']],
+                'invoices'       => ['Invoices & credit notes', ['view', 'void', 'credit']],
                 'farm_records'   => ['Farm Records', ['view', 'edit']],
                 'freight'        => ['Freight Space', ['view', 'create', 'edit', 'delete', 'invoice']],
             ],

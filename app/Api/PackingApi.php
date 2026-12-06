@@ -11,7 +11,7 @@ final class PackingApi extends BaseApi
 {
     protected function rules(): array
     {
-        return ['list' => 'packing.view', 'update' => 'packing.edit'];
+        return ['list' => 'packing.view', 'update' => 'packing.edit', 'recalc' => 'packing.edit'];
     }
 
     protected function readOnly(): array
@@ -55,5 +55,25 @@ final class PackingApi extends BaseApi
         DB::update('packing_lists', $data, 'id = :id', ['id' => $pl['id']]);
         Log::write('packing_list', (int)$pl['id'], 'update', "Packing list {$pl['packing_list_no']} details updated", (int)$pl['order_id']);
         return ['_message' => 'Packing details saved.'];
+    }
+
+    /** Gross, volumetric and net weight worked out again from the boxes received and the order's box type. */
+    protected function doRecalc(): array
+    {
+        $pl = DB::one('SELECT * FROM packing_lists WHERE id = :id', ['id' => $this->req->int('id')]);
+        if (!$pl) throw new HttpException('Packing list not found.', 404);
+        if ($pl['status'] === 'invoiced') throw new HttpException('This packing list is invoiced; weights can no longer change.', 409);
+        $order = \App\Services\OrderService::find((int)$pl['order_id']);
+        $w = \App\Services\OrderService::weights($order);
+        if ($w['boxes'] <= 0) throw new HttpException('No boxes were recorded on the delivery check, so there is nothing to work the weights out from.', 422);
+        $data = ['net_weight_kg' => $w['net_kg']];
+        if ($w['gross_kg'] !== null) $data['gross_weight_kg'] = $w['gross_kg'];
+        if ($w['volume_kg'] !== null) $data['volume_weight_kg'] = $w['volume_kg'];
+        DB::update('packing_lists', $data, 'id = :id', ['id' => $pl['id']]);
+        Log::write('packing_list', (int)$pl['id'], 'update', sprintf('Weights worked out from %s boxes (%s)', qty($w['boxes']), $w['box_type'] ?: 'no box type'), (int)$pl['order_id']);
+        $miss = [];
+        if ($w['volume_kg'] === null) $miss[] = 'the box type has no dimensions';
+        if ($w['gross_kg'] === null) $miss[] = 'the box type has no gross weight per box';
+        return ['_message' => 'Weights updated' . ($miss ? ' (' . implode('; ', $miss) . ' — set them under Setup Lists → Box Types)' : '') . '.'];
     }
 }

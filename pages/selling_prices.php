@@ -1,72 +1,117 @@
 <div class="page-head">
   <div class="title"><div class="ico"><i class="bi bi-currency-dollar"></i></div>
-    <div><h2>Selling Prices</h2><div class="sub">General customer price per variety and length — e.g. <em>Explorer, 50 cm = USD 0.50</em>. New order lines start from this price (converted to the order currency).</div></div></div>
+    <div><h2>Selling Prices</h2><div class="sub">Each customer has their own price per variety and stem length. A new order line takes the customer's price first, then the general price, and stays editable on the order.</div></div></div>
 </div>
-<div class="row g-3">
-  <?php if (can('selling_prices.edit')): ?>
-  <div class="col-lg-4">
-    <div class="card"><div class="card-header"><h3><i class="bi bi-lightning-charge me-1 text-primary"></i>Set a selling price</h3></div>
-      <div class="card-body">
-        <form id="spForm" class="row g-3" novalidate>
-          <div class="col-12"><label class="form-label">Variety <span class="req">*</span></label><select class="form-select" name="variety_id"></select></div>
-          <div class="col-12"><label class="form-label">Length(s) <span class="req">*</span></label><select class="form-select" name="length_ids" multiple></select></div>
-          <div class="col-5"><label class="form-label">Currency</label><select class="form-select" name="currency_id"></select></div>
-          <div class="col-7"><label class="form-label">Price per stem <span class="req">*</span></label><input type="number" min="0" step="0.0001" class="form-control form-control-lg tabular" name="price"></div>
-          <div class="col-12"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" id="sync" name="sync_farms"><label class="form-check-label small" for="sync">Also overwrite the farm-specific selling price on every farm that prices this variety/length in the same currency</label></div></div>
-          <div class="col-12" id="spContext"></div>
-          <div class="col-12"><button class="btn btn-primary w-100"><i class="bi bi-check2 me-1"></i>Save price</button></div>
-        </form>
-      </div>
+<div class="card mb-3"><div class="card-body py-2">
+  <div class="row g-2 align-items-end">
+    <div class="col-12 col-md-4"><label class="form-label">Price list</label><select class="form-select" id="pmCustomer"></select></div>
+    <div class="col-6 col-md-2"><label class="form-label">Currency</label><select class="form-select" id="pmCurrency"></select></div>
+    <div class="col-6 col-md-3"><label class="form-label">Find variety</label><input class="form-control" id="pmSearch" placeholder="Name, colour or category"></div>
+    <div class="col-12 col-md-3 d-flex gap-2 flex-wrap justify-content-md-end">
+      <?php if (can('selling_prices.edit')): ?>
+      <button class="btn btn-light d-none" id="pmCopy"><i class="bi bi-copy me-1"></i>Copy from…</button>
+      <button class="btn btn-primary" id="pmSave" disabled><i class="bi bi-check2 me-1"></i>Save changes</button>
+      <?php endif; ?>
     </div>
   </div>
-  <?php endif; ?>
-  <div class="<?= can('selling_prices.edit') ? 'col-lg-8' : 'col-12' ?>">
-    <div class="card"><div class="card-body">
-      <table class="table table-hover w-100" id="spTable"><thead><tr><th>Variety</th><th>Length</th><th class="num">Selling price</th><th class="num">Farm buying range</th><th class="num">Margin</th><th class="num">Farms</th><th>Updated</th><th></th></tr></thead></table>
-    </div></div>
-  </div>
-</div>
+  <div class="small text-secondary mt-2" id="pmInfo"></div>
+</div></div>
+<div class="card"><div class="card-body p-0">
+  <div class="table-responsive" style="max-height:70vh"><table class="table table-sm align-middle mb-0 price-matrix" id="pmTable"></table></div>
+</div></div>
+<style>
+  .price-matrix thead th { position: sticky; top: 0; background: var(--bs-body-bg, #fff); z-index: 2; white-space: nowrap; }
+  .price-matrix td:first-child, .price-matrix th:first-child { position: sticky; left: 0; background: var(--bs-body-bg, #fff); z-index: 1; min-width: 220px; }
+  .price-matrix .pm-in { width: 84px; text-align: right; margin-left: auto; }
+  .price-matrix .pm-in.changed { background: #fef9c3; border-color: #eab308; }
+  .price-matrix .pm-gen { font-size: .72rem; color: #64748b; text-align: right; white-space: nowrap; }
+  .price-matrix tr.cat td { background: #f8fafc; font-weight: 700; font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; }
+</style>
 <?php ob_start(); ?>
 (function () {
-  const { get, api, esc, fmt, table, select2, setSelect, confirm, can, busy, MG } = App;
-  const dt = table('#spTable', {
-    ajax: (d, cb) => get('pricing.selling_list', {}, { quiet: true }).then(r => cb({ data: r })).catch(() => cb({ data: [] })),
-    columns: [
-      { data: 'variety', render: (v, t, r) => t === 'display' ? `<div class="d-flex align-items-center">${App.vimg(r.variety_image, 32)}<div><strong>${esc(v)}</strong><div class="small text-secondary">${esc([r.colour, r.category].filter(Boolean).join(' · '))}</div></div></div>` : v },
-      { data: 'length' },
-      { data: 'price', className: 'num', render: (v, t, r) => t === 'display' ? `<span class="small text-secondary">${esc(r.currency)}</span> <strong>${fmt.money(v, 4)}</strong>` : +v },
-      { data: null, className: 'num', render: (r) => r.min_buy !== null ? `${fmt.money(r.min_buy, 4)} – ${fmt.money(r.max_buy, 4)}` : '<span class="text-secondary small">no farms in ' + esc(r.currency) + '</span>' },
-      { data: null, className: 'num', render: (r, t) => { if (r.max_buy === null || !+r.price) return ''; const m = (r.price - r.max_buy) / r.price * 100; return t === 'display' ? `<span class="${m < 0 ? 'text-danger' : (m < 15 ? 'text-warning' : 'text-success')} fw-semibold" title="Against the most expensive farm">≥ ${fmt.pct(m)}</span>` : m; } },
-      { data: 'farms', className: 'num' },
-      { data: 'updated_at', render: (v, t, r) => t === 'display' ? `<span class="small">${fmt.date(v)}<br><span class="text-secondary">${esc(r.updated_by_name || '')}</span></span>` : v },
-      { data: null, orderable: false, className: 'actions', render: (r) => can('selling_prices.edit') ? `<button class="btn btn-sm btn-light" data-use='${esc(JSON.stringify({ variety_id: r.variety_id, variety: r.variety, length_id: r.length_id, length: r.length, currency_id: r.currency_id, price: r.price }))}' title="Edit"><i class="bi bi-pencil"></i></button><button class="btn btn-sm btn-light text-danger" data-del="${r.id}"><i class="bi bi-trash"></i></button>` : '' }
-    ], order: [[0, 'asc']]
+  const { get, api, esc, fmt, select2, setSelect, confirm, can, busy, toast, MG, modalForm } = App;
+  const editable = can('selling_prices.edit');
+  let M = null; const changed = new Map();
+  const $c = $('#pmCustomer'), $cur = $('#pmCurrency');
+  // "General price list" is customer 0
+  $c.select2({ theme: 'bootstrap-5', width: '100%', data: [{ id: '0', text: 'General price list (all customers)' }],
+    ajax: { url: 'api.php', delay: 200, data: (p) => ({ r: 'resource.options', source: 'customers', q: p.term || '' }),
+      processResults: (res) => ({ results: [{ id: '0', text: 'General price list (all customers)' }].concat(((res && res.data) || []).map(x => ({ id: String(x.id), text: x.text }))) }) } });
+  select2($cur, 'currencies', { required: true });
+  const key = (v, l) => v + '_' + l;
+  const P = (n) => +n ? (+n).toFixed(4).replace(/0+$/, '').replace(/\.$/, '') : '';
+
+  async function load() {
+    if (changed.size && !(await confirm({ title: 'Discard unsaved changes?', icon: 'warning', confirmText: 'Discard' }))) return false;
+    changed.clear(); $('#pmSave').prop('disabled', true);
+    $('#pmTable').html(`<tbody><tr><td class="p-4">${App.loader('Loading prices…')}</td></tr></tbody>`);
+    M = await get('pricing.matrix', { customer_id: $c.val() || 0 }, { quiet: true });
+    await setSelect($cur, 'currencies', M.default_currency_id);
+    $('#pmCopy').toggleClass('d-none', !M.customer);
+    const n = Object.keys(M.prices).length;
+    $('#pmInfo').html(M.customer
+      ? `<i class="bi bi-person me-1"></i><strong>${esc(M.customer.name)}</strong> pays in ${esc(M.customer.currency)} · ${n} price(s) on this list. Grey figures are the general price, used when this customer has none.`
+      : `<i class="bi bi-globe2 me-1"></i>General list · ${n} price(s). Used for any customer without their own price for a variety/length.`);
+    draw();
+    return true;
+  }
+
+  function draw() {
+    const q = $('#pmSearch').val().trim().toLowerCase();
+    const head = `<thead><tr><th>Variety</th>${M.lengths.map(l => `<th class="text-end">${esc(l.name)} cm</th>`).join('')}</tr></thead>`;
+    let body = '', cat = null;
+    M.varieties.filter(v => !q || [v.name, v.colour, v.category].join(' ').toLowerCase().includes(q)).forEach(v => {
+      if ((v.category || '') !== cat) { cat = v.category || ''; body += `<tr class="cat"><td colspan="${M.lengths.length + 1}">${esc(cat || 'Other')}</td></tr>`; }
+      body += `<tr><td><div class="d-flex align-items-center">${App.vimg(v.image, 28)}<div><strong>${esc(v.name)}</strong>${v.colour ? `<div class="small text-secondary">${esc(v.colour)}</div>` : ''}</div></div></td>`;
+      M.lengths.forEach(l => {
+        const k = key(v.id, l.id), p = M.prices[k], g = M.general[k], buy = (M.buy[k] || []).join(', ');
+        const val = changed.has(k) ? changed.get(k) : (p ? P(p.price) : '');
+        const otherCur = p && +p.currency_id !== +$cur.val() ? `<span class="badge text-bg-light">${esc(p.currency)}</span>` : '';
+        const hint = M.customer && g ? `general ${esc(g.currency)} ${P(g.price)}` : '';
+        const title = [buy ? 'Farm buying: ' + buy : '', M.customer && g ? 'General: ' + g.currency + ' ' + P(g.price) : ''].filter(Boolean).join(' · ');
+        body += `<td title="${esc(title)}">${editable
+          ? `<input type="number" min="0" step="0.0001" class="form-control form-control-sm pm-in tabular ${changed.has(k) ? 'changed' : ''}" data-k="${k}" data-v="${v.id}" data-l="${l.id}" value="${esc(val)}" placeholder="${M.customer && g ? esc(P(g.price)) : ''}">`
+          : `<div class="text-end tabular">${esc(val)}</div>`}<div class="pm-gen">${otherCur}${hint}</div></td>`;
+      });
+      body += '</tr>';
+    });
+    $('#pmTable').html(head + `<tbody>${body || `<tr><td colspan="${M.lengths.length + 1}" class="text-center text-secondary p-4">No varieties match.</td></tr>`}</tbody>`);
+  }
+
+  $('#pmTable').on('input', '.pm-in', function () {
+    const k = $(this).data('k'); const p = M.prices[k]; const orig = p ? P(p.price) : '';
+    if (this.value === orig) changed.delete(k); else changed.set(k, this.value);
+    $(this).toggleClass('changed', changed.has(k));
+    $('#pmSave').prop('disabled', !changed.size).html(`<i class="bi bi-check2 me-1"></i>Save ${changed.size ? changed.size + ' change(s)' : 'changes'}`);
   });
-  const $f = $('#spForm'); if (!$f.length) return;
-  const F = (n) => $f.find(`[name="${n}"]`);
-  select2(F('variety_id'), 'varieties', { required: true }); select2(F('length_ids'), 'lengths', {}); select2(F('currency_id'), 'currencies', { required: true });
-  const usd = (MG.currencies || []).find(c => c.code === 'USD') || MG.currencies[0];
-  setSelect(F('currency_id'), 'currencies', usd.id, usd.code);
-  F('variety_id').on('change', () => {
-    const v = F('variety_id').val(); if (!v) { $('#spContext').html(''); return; }
-    const rows = dt.rows().data().toArray().filter(r => +r.variety_id === +v);
-    $('#spContext').html(rows.length ? `<div class="small p-2 rounded" style="background:var(--mg-muted-bg)"><strong>Current:</strong> ${rows.map(r => `${esc(r.length)} → ${esc(r.currency)} ${fmt.money(r.price, 4)}`).join(' · ')}</div>` : '<div class="small text-secondary">No general prices yet for this variety.</div>');
+  $('#pmSearch').on('input', App.debounce(draw, 200));
+  let reverting = false;
+  $c.on('change', async () => {
+    if (reverting) return;
+    const prev = M ? (M.customer ? M.customer : null) : undefined;
+    if (!(await load()) && prev !== undefined) {
+      // kept the unsaved changes: put the previous list back in the picker without reloading
+      reverting = true;
+      if (prev) await setSelect($c, 'customers', prev.id, prev.name); else $c.val('0').trigger('change');
+      reverting = false;
+    }
   });
-  $f.on('submit', async function (e) {
-    e.preventDefault();
-    const $b = $f.find('button'); busy($b, true, 'Saving…');
-    try { await api('pricing.selling_save', { variety_id: F('variety_id').val(), length_ids: F('length_ids').val(), currency_id: F('currency_id').val(), price: F('price').val(), sync_farms: $('#sync').is(':checked') ? 1 : 0 }); F('price').val(''); dt.ajax.reload(null, false); F('variety_id').trigger('change'); }
-    catch (err) { } finally { busy($b, false); }
+  $cur.on('change', () => M && draw());
+  $('#pmSave').on('click', async function () {
+    const cells = [...changed.entries()].map(([k, price]) => { const [v, l] = k.split('_'); return { variety_id: v, length_id: l, price }; });
+    busy(this, true, 'Saving…');
+    try { await api('pricing.matrix_save', { customer_id: $c.val() || 0, currency_id: $cur.val(), cells }); changed.clear(); await load(); }
+    catch (e) { } finally { busy(this, false); $('#pmSave').prop('disabled', !changed.size); }
   });
-  $('#spTable').on('click', '[data-use]', async function () {
-    const r = JSON.parse($(this).attr('data-use'));
-    await setSelect(F('variety_id'), 'varieties', r.variety_id, r.variety);
-    F('length_ids').empty().append(new Option(r.length, r.length_id, true, true)).trigger('change');
-    await setSelect(F('currency_id'), 'currencies', r.currency_id);
-    F('price').val(r.price).trigger('focus'); window.scrollTo({ top: 0, behavior: 'smooth' });
+  $('#pmCopy').on('click', () => {
+    modalForm({ title: 'Copy prices into ' + M.customer.name, icon: 'bi-copy', size: 'md', submitText: 'Copy prices',
+      fields: [{ name: 'from_customer_id', label: 'Copy from customer (leave empty for the general list)', type: 'select', source: 'customers', col: 12 },
+               { name: 'overwrite', label: 'Overwrite prices this customer already has', type: 'switch', default: 0, col: 12 }],
+      onSubmit: async (d) => { await api('pricing.matrix_copy', { customer_id: M.customer.id, from_customer_id: d.from_customer_id || 0, overwrite: d.overwrite ? 1 : 0 }); changed.clear(); await load(); } });
   });
-  $('#spTable').on('click', '[data-del]', async function () {
-    if (await confirm({ title: 'Remove this selling price?', icon: 'warning', danger: true, confirmText: 'Remove' })) { await api('pricing.selling_delete', { id: $(this).data('del') }); dt.ajax.reload(null, false); }
-  });
+  window.addEventListener('beforeunload', (e) => { if (changed.size) { e.preventDefault(); e.returnValue = ''; } });
+  // ?customer=<id> opens that customer's list
+  const qs = new URLSearchParams(location.search).get('customer');
+  if (qs) setSelect($c, 'customers', qs).then(() => {}); else { $c.append(new Option('General price list (all customers)', '0', true, true)).trigger('change'); }
 })();
 <?php $pageInline = ob_get_clean(); ?>

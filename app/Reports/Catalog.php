@@ -164,6 +164,15 @@ final class Catalog
                               ['total', 'Amount', 'money'], ['exchange_rate', 'Rate', 'rate'], ['base_total', 'Base', 'money'], ['status', 'Status']],
                 'totals' => ['base_total'],
             ],
+            'credit_note_register' => [
+                'group' => 'Sales', 'title' => 'Credit notes register', 'icon' => 'bi-receipt-cutoff', 'desc' => 'Credit notes raised, with the amount charged back to farms.', 'filters' => ['date', 'customer'],
+                'sql' => "SELECT cn.credit_note_no, cn.credit_date, c.name AS customer, i.invoice_no, cn.reason, cur.code AS currency, cn.total, cn.base_total, cn.farm_base_total, cn.status
+                            FROM credit_notes cn JOIN customers c ON c.id = cn.customer_id JOIN invoices i ON i.id = cn.invoice_id JOIN currencies cur ON cur.id = cn.currency_id
+                           WHERE cn.credit_date BETWEEN :from AND :to AND (:customer_id IS NULL OR cn.customer_id = :customer_id) ORDER BY cn.credit_date DESC, cn.id DESC",
+                'columns' => [['credit_note_no', 'Credit note'], ['credit_date', 'Date', 'date'], ['customer', 'Customer'], ['invoice_no', 'Invoice'], ['reason', 'Reason'], ['currency', 'Cur'],
+                              ['total', 'Amount', 'money'], ['base_total', 'Base', 'money'], ['farm_base_total', 'Farm charge-back', 'money'], ['status', 'Status']],
+                'totals' => ['base_total', 'farm_base_total'],
+            ],
             'other_sales_register' => [
                 'group' => 'Sales', 'title' => 'Other sales register', 'icon' => 'bi-bag-plus', 'desc' => 'Sales captured outside the order pipeline.', 'filters' => ['date', 'customer'],
                 'sql' => "SELECT i.invoice_no, i.invoice_date, b.name AS bill_to, c.name AS customer, i.shipment_details, i.s_number, i.boxes, cur.code AS currency, i.total, i.base_total
@@ -217,7 +226,7 @@ final class Catalog
             // ---------------------------------------------------------------- FINANCE
             'profit_loss' => [
                 'group' => 'Finance', 'title' => 'Profit & loss by month', 'icon' => 'bi-bar-chart-steps', 'financial' => true,
-                'desc' => 'Sales and other charges less farm cost, freight space cost, other costs and expenses (base currency).', 'filters' => ['date'],
+                'desc' => 'Sales less credit notes, plus freight space sales and other charges, less farm cost (net of charge-backs), freight space cost, other costs and expenses (base currency).', 'filters' => ['date'],
                 'php' => function (array $f) {
                     $p = ['from' => $f['from'], 'to' => $f['to']];
                     $m = [];
@@ -227,23 +236,29 @@ final class Catalog
                     $add("SELECT DATE_FORMAT(invoice_date,'%Y-%m') month, SUM(base_total) v FROM invoices WHERE status='open' AND invoice_date BETWEEN :from AND :to GROUP BY month", 'sales');
                     $add("SELECT DATE_FORMAT(cost_date,'%Y-%m') month, SUM(selling_base) v FROM customer_other_costs WHERE cost_date BETWEEN :from AND :to GROUP BY month", 'other_income');
                     $add("SELECT DATE_FORMAT(o.departure_date,'%Y-%m') month, SUM(COALESCE(fo.farm_invoice_amount, fo.cost_amount) * fo.exchange_rate) v FROM farm_orders fo JOIN orders o ON o.id = fo.order_id WHERE fo.status='received' AND o.departure_date BETWEEN :from AND :to GROUP BY month", 'farm_cost');
-                    $add("SELECT DATE_FORMAT(departure_date,'%Y-%m') month, SUM(base_cost) v FROM freight_bookings WHERE status <> 'cancelled' AND departure_date BETWEEN :from AND :to GROUP BY month", 'freight_cost');
+                    $add("SELECT DATE_FORMAT(credit_date,'%Y-%m') month, SUM(base_total) v FROM credit_notes WHERE status='open' AND credit_date BETWEEN :from AND :to GROUP BY month", 'credits');
+                    $add("SELECT DATE_FORMAT(credit_date,'%Y-%m') month, SUM(farm_base_total) v FROM credit_notes WHERE status='open' AND credit_date BETWEEN :from AND :to GROUP BY month", 'farm_credits');
+                    $add("SELECT month, SUM(v) v FROM (SELECT DATE_FORMAT(departure_date,'%Y-%m') month, base_cost v FROM freight_bookings WHERE status <> 'cancelled' AND departure_date BETWEEN :from AND :to
+                          UNION ALL SELECT DATE_FORMAT(invoice_date,'%Y-%m'), base_cost FROM fs_shipments WHERE status <> 'cancelled' AND invoice_date BETWEEN :from AND :to) x GROUP BY month", 'freight_cost');
+                    $add("SELECT DATE_FORMAT(invoice_date,'%Y-%m') month, SUM(base_sell) v FROM fs_shipments WHERE status <> 'cancelled' AND invoice_date BETWEEN :from AND :to GROUP BY month", 'fs_sales');
                     $add("SELECT DATE_FORMAT(cost_date,'%Y-%m') month, SUM(buying_base) v FROM customer_other_costs WHERE cost_date BETWEEN :from AND :to GROUP BY month", 'other_cost');
                     $add("SELECT DATE_FORMAT(expense_date,'%Y-%m') month, SUM(base_amount) v FROM expenses WHERE expense_date BETWEEN :from AND :to GROUP BY month", 'expenses');
                     ksort($m);
                     $rows = [];
                     foreach ($m as $month => $v) {
-                        $income = ($v['sales'] ?? 0) + ($v['other_income'] ?? 0);
-                        $cost = ($v['farm_cost'] ?? 0) + ($v['freight_cost'] ?? 0) + ($v['other_cost'] ?? 0) + ($v['expenses'] ?? 0);
-                        $rows[] = ['month' => $month, 'sales' => $v['sales'] ?? 0, 'other_income' => $v['other_income'] ?? 0, 'farm_cost' => $v['farm_cost'] ?? 0,
+                        $income = ($v['sales'] ?? 0) + ($v['other_income'] ?? 0) + ($v['fs_sales'] ?? 0) - ($v['credits'] ?? 0);
+                        $farmCost = ($v['farm_cost'] ?? 0) - ($v['farm_credits'] ?? 0);
+                        $cost = $farmCost + ($v['freight_cost'] ?? 0) + ($v['other_cost'] ?? 0) + ($v['expenses'] ?? 0);
+                        $rows[] = ['month' => $month, 'sales' => $v['sales'] ?? 0, 'credits' => $v['credits'] ?? 0, 'fs_sales' => $v['fs_sales'] ?? 0, 'other_income' => $v['other_income'] ?? 0, 'farm_cost' => $farmCost,
                                    'freight_cost' => $v['freight_cost'] ?? 0, 'other_cost' => $v['other_cost'] ?? 0, 'expenses' => $v['expenses'] ?? 0,
                                    'net' => round($income - $cost, 2), 'margin' => $income > 0 ? round(($income - $cost) / $income * 100, 1) : null];
                     }
                     return $rows;
                 },
-                'columns' => [['month', 'Month'], ['sales', 'Sales', 'money'], ['other_income', 'Other charges', 'money'], ['farm_cost', 'Farm cost', 'money'], ['freight_cost', 'Freight space', 'money'],
+                'columns' => [['month', 'Month'], ['sales', 'Sales', 'money'], ['credits', 'Credit notes', 'money'], ['fs_sales', 'Freight space sales', 'money'], ['other_income', 'Other charges', 'money'],
+                              ['farm_cost', 'Farm cost (net of charge-backs)', 'money'], ['freight_cost', 'Freight space cost', 'money'],
                               ['other_cost', 'Other costs', 'money'], ['expenses', 'Expenses', 'money'], ['net', 'Net profit', 'money'], ['margin', 'Margin', 'pct']],
-                'totals' => ['sales', 'other_income', 'farm_cost', 'freight_cost', 'other_cost', 'expenses', 'net'], 'chart' => ['line', 'month', ['sales', 'net']],
+                'totals' => ['sales', 'credits', 'fs_sales', 'other_income', 'farm_cost', 'freight_cost', 'other_cost', 'expenses', 'net'], 'chart' => ['line', 'month', ['sales', 'net']],
             ],
             'receivables_aging' => [
                 'group' => 'Finance', 'title' => 'Receivables ageing', 'icon' => 'bi-hourglass-split', 'desc' => 'What each customer owes, by age (FIFO).', 'filters' => [],
@@ -327,26 +342,32 @@ final class Catalog
             ],
 
             // ---------------------------------------------------------------- FREIGHT
-            'freight_utilization' => [
-                'group' => 'Freight space', 'title' => 'Booking utilisation & margin', 'icon' => 'bi-speedometer2', 'desc' => 'How full each booking flew and what it earned.', 'filters' => ['date', 'agent'],
-                'sql' => "SELECT b.booking_no, b.departure_date, CONCAT(b.origin, '→', b.destination) AS route, a.name AS agent, b.capacity_kg,
-                                 COALESCE(SUM(fa.chargeable_kg),0) AS sold_kg, ROUND(COALESCE(SUM(fa.chargeable_kg),0) / b.capacity_kg * 100, 1) AS utilization,
-                                 b.base_cost AS cost, COALESCE(SUM(fa.base_amount),0) AS sales, COALESCE(SUM(fa.base_amount),0) - b.base_cost AS margin
-                            FROM freight_bookings b JOIN shipping_agents a ON a.id = b.shipping_agent_id LEFT JOIN freight_allocations fa ON fa.booking_id = b.id
-                           WHERE b.status <> 'cancelled' AND b.departure_date BETWEEN :from AND :to AND (:agent_id IS NULL OR b.shipping_agent_id = :agent_id)
-                           GROUP BY b.id, b.booking_no, b.departure_date, b.origin, b.destination, a.name, b.capacity_kg, b.base_cost ORDER BY b.departure_date DESC",
-                'columns' => [['booking_no', 'Booking'], ['departure_date', 'Departure', 'date'], ['route', 'Route'], ['agent', 'Agent'], ['capacity_kg', 'Capacity kg', 'qty'], ['sold_kg', 'Sold kg', 'qty'],
-                              ['utilization', 'Utilisation', 'pct'], ['cost', 'Cost', 'money'], ['sales', 'Sales', 'money'], ['margin', 'Margin', 'money']],
-                'totals' => ['capacity_kg', 'sold_kg', 'cost', 'sales', 'margin'], 'chart' => ['bar', 'booking_no', ['cost', 'sales'], 20],
+            'fs_shipments' => [
+                'group' => 'Freight space', 'title' => 'Freight shipments & margin', 'icon' => 'bi-airplane', 'financial' => true, 'desc' => 'Every freight shipment: chargeable kg, what the client paid, what the airline charged.', 'filters' => ['date'],
+                'sql' => "SELECT s.invoice_no, s.invoice_date, c.name AS client, a.name AS airline, d.name AS destination, m.name AS commodity, s.chargeable_kg,
+                                 s.base_sell AS sales, s.base_cost AS cost, s.base_sell - s.base_cost AS margin, ROUND((s.base_sell - s.base_cost) / NULLIF(s.base_sell, 0) * 100, 1) AS margin_pct
+                            FROM fs_shipments s JOIN fs_clients c ON c.id = s.client_id JOIN fs_airlines a ON a.id = s.airline_id
+                            JOIN fs_destinations d ON d.id = s.destination_id JOIN fs_commodities m ON m.id = s.commodity_id
+                           WHERE s.status <> 'cancelled' AND s.invoice_date BETWEEN :from AND :to ORDER BY s.invoice_date DESC",
+                'columns' => [['invoice_no', 'Invoice'], ['invoice_date', 'Date', 'date'], ['client', 'Client'], ['airline', 'Airline'], ['destination', 'Destination'], ['commodity', 'Commodity'],
+                              ['chargeable_kg', 'Chargeable kg', 'qty'], ['sales', 'Sales', 'money'], ['cost', 'Cost', 'money'], ['margin', 'Margin', 'money'], ['margin_pct', 'Margin %', 'pct']],
+                'totals' => ['chargeable_kg', 'sales', 'cost', 'margin'],
             ],
-            'freight_by_customer' => [
-                'group' => 'Freight space', 'title' => 'Freight customers', 'icon' => 'bi-people', 'desc' => 'Who buys your cargo space.', 'filters' => ['date'],
-                'sql' => "SELECT c.name AS customer, COUNT(DISTINCT fa.booking_id) AS bookings, SUM(fa.boxes) AS boxes, SUM(fa.chargeable_kg) AS kg,
-                                 SUM(fa.base_amount) AS sales, ROUND(SUM(fa.base_amount) / NULLIF(SUM(fa.chargeable_kg),0), 2) AS per_kg
-                            FROM freight_allocations fa JOIN freight_bookings b ON b.id = fa.booking_id JOIN customers c ON c.id = fa.customer_id
-                           WHERE b.departure_date BETWEEN :from AND :to GROUP BY c.id, c.name ORDER BY sales DESC",
-                'columns' => [['customer', 'Customer'], ['bookings', 'Flights', 'int'], ['boxes', 'Boxes', 'int'], ['kg', 'Chargeable kg', 'qty'], ['sales', 'Sales', 'money'], ['per_kg', 'Avg / kg', 'money']],
-                'totals' => ['boxes', 'kg', 'sales'],
+            'fs_by_airline' => [
+                'group' => 'Freight space', 'title' => 'Freight by airline & destination', 'icon' => 'bi-diagram-3', 'financial' => true, 'desc' => 'Which airlines and routes you use most and what they earn.', 'filters' => ['date'],
+                'sql' => "SELECT a.name AS airline, d.name AS destination, COUNT(*) AS shipments, SUM(s.chargeable_kg) AS kg, SUM(s.base_sell) AS sales, SUM(s.base_sell - s.base_cost) AS margin
+                            FROM fs_shipments s JOIN fs_airlines a ON a.id = s.airline_id JOIN fs_destinations d ON d.id = s.destination_id
+                           WHERE s.status <> 'cancelled' AND s.invoice_date BETWEEN :from AND :to GROUP BY a.id, a.name, d.id, d.name ORDER BY sales DESC",
+                'columns' => [['airline', 'Airline'], ['destination', 'Destination'], ['shipments', 'Shipments', 'int'], ['kg', 'Chargeable kg', 'qty'], ['sales', 'Sales', 'money'], ['margin', 'Margin', 'money']],
+                'totals' => ['shipments', 'kg', 'sales', 'margin'],
+            ],
+            'fs_quotes' => [
+                'group' => 'Freight space', 'title' => 'Quotation hit rate', 'icon' => 'bi-chat-square-quote', 'desc' => 'Quotes sent per client and how many were accepted.', 'filters' => ['date'],
+                'sql' => "SELECT c.name AS client, COUNT(*) AS quotes, SUM(q.status = 'accepted') AS accepted, SUM(q.status = 'declined') AS declined,
+                                 ROUND(SUM(q.status = 'accepted') / COUNT(*) * 100, 1) AS hit_rate, SUM(q.chargeable_kg) AS kg
+                            FROM fs_quotes q JOIN fs_clients c ON c.id = q.client_id WHERE q.quote_date BETWEEN :from AND :to GROUP BY c.id, c.name ORDER BY quotes DESC",
+                'columns' => [['client', 'Client'], ['quotes', 'Quotes', 'int'], ['accepted', 'Accepted', 'int'], ['declined', 'Declined', 'int'], ['hit_rate', 'Hit rate', 'pct'], ['kg', 'Chargeable kg quoted', 'qty']],
+                'totals' => ['quotes', 'accepted', 'declined', 'kg'],
             ],
 
             // ---------------------------------------------------------------- SYSTEM

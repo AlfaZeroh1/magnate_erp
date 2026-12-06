@@ -12,7 +12,8 @@ $pl = DB::one('SELECT pl.*, dp.name AS entry FROM packing_lists pl LEFT JOIN dro
 if (!$pl) throw new App\Core\HttpException('No packing list for this order yet.', 409);
 
 // every order line with its farm allocations (lines that were never allocated still show, as "not supplied")
-$rows = DB::all("SELECT ol.id AS line_id, ol.stems AS ordered, ol.remarks, v.name AS variety, v.colour, v.image, pc.name AS category,
+$rows = DB::all("SELECT ol.id AS line_id, ol.stems AS ordered, ol.unit, ol.boxes AS ordered_boxes, ol.sample_box_id, sb.label AS sample_label,
+                        ol.remarks, v.name AS variety, v.colour, v.image, pc.name AS category,
                         l.id AS length_id, l.name AS length, l.sort_order AS lsort, ob.name AS mark,
                         f.name AS farm, la.received_stems AS stems, la.received_boxes AS boxes, la.pack_rate, la.variance_reason
                    FROM order_lines ol
@@ -22,8 +23,9 @@ $rows = DB::all("SELECT ol.id AS line_id, ol.stems AS ordered, ol.remarks, v.nam
                    LEFT JOIN order_by ob ON ob.id = ol.order_by_id
                    LEFT JOIN line_allocations la ON la.order_line_id = ol.id
                    LEFT JOIN farms f ON f.id = la.farm_id
+                   LEFT JOIN sample_boxes sb ON sb.id = ol.sample_box_id
                   WHERE ol.order_id = :o
-                  ORDER BY pc.name IS NULL, pc.name, v.name, l.sort_order, ol.id, (COALESCE(la.received_stems,0) > 0) DESC, f.name", ['o' => $id]);
+                  ORDER BY ol.sample_box_id IS NOT NULL, ol.sample_box_id, pc.name IS NULL, pc.name, v.name, l.sort_order, ol.id, (COALESCE(la.received_stems,0) > 0) DESC, f.name", ['o' => $id]);
 
 // stem lengths that carry stock become column groups (like the 40 / 50 / 60 cm blocks on the sheet)
 $lengths = [];
@@ -33,7 +35,7 @@ uasort($lengths, fn($a, $b) => $a['sort'] <=> $b['sort'] ?: strnatcmp($a['name']
 
 // group: category → order line → farm rows
 $cats = [];
-foreach ($rows as $r) $cats[doc_group($r['category'])][$r['line_id']][] = $r;
+foreach ($rows as $r) $cats[$r['sample_box_id'] ? doc_group('Sample box: ' . $r['sample_label'] . ' — no charge') : doc_group($r['category'])][$r['line_id']][] = $r;
 $multiMark = count(array_unique(array_map(fn($r) => (string)$r['mark'], $rows))) > 1;
 
 $docTitle = 'Packing List'; $docNo = $pl['packing_list_no'];
@@ -73,9 +75,17 @@ $T = ['ordered' => 0, 'stems' => 0, 'boxes' => 0, 'balance' => 0, 'len' => array
     <?php foreach ($lines as $list):
         $first = $list[0];
         $supplied = array_sum(array_map(fn($r) => (int)$r['stems'], $list));
-        $balance = max(0, (int)$first['ordered'] - $supplied);
-        $rates = array_filter(array_map(fn($r) => (float)$r['boxes'] > 0 ? (int)$r['stems'] / (float)$r['boxes'] : (float)$r['pack_rate'], $list));
-        $balBoxes = $balance > 0 && $rates ? $balance / (array_sum($rates) / count($rates)) : null;
+        $isBox = $first['unit'] === 'boxes';
+        $suppliedBoxes = array_sum(array_map(fn($r) => (float)$r['boxes'], $list));
+        if ($isBox) {
+            // ordered in boxes: the balance is counted in boxes
+            $balBoxes = max(0, (float)$first['ordered_boxes'] - $suppliedBoxes);
+            $balance = 0;
+        } else {
+            $balance = max(0, (int)$first['ordered'] - $supplied);
+            $rates = array_filter(array_map(fn($r) => (float)$r['boxes'] > 0 ? (int)$r['stems'] / (float)$r['boxes'] : (float)$r['pack_rate'], $list));
+            $balBoxes = $balance > 0 && $rates ? $balance / (array_sum($rates) / count($rates)) : null;
+        }
         $T['ordered'] += (int)$first['ordered']; $T['balance'] += $balance;
         $reasons = array_unique(array_filter(array_map(fn($r) => $r['variance_reason'], $list)));
         $remarks = implode(' · ', array_filter([$multiMark && $first['mark'] ? 'Mark ' . $first['mark'] : '', $first['remarks'], implode(', ', $reasons)]));
@@ -88,7 +98,7 @@ $T = ['ordered' => 0, 'stems' => 0, 'boxes' => 0, 'balance' => 0, 'len' => array
         <td><?= e($s > 0 ? $r['farm'] : ($r['farm'] ?: '—')) ?></td>
         <td><?= variety_img($r['image'], 22) ?><strong><?= e($r['variety']) ?></strong></td>
         <td><?= e($r['colour']) ?></td>
-        <td class="r"><?= $i === 0 ? qty($first['ordered']) : '' ?></td>
+        <td class="r"><?= $i === 0 ? ($isBox ? qty($first['ordered_boxes']) . ' bx' : qty($first['ordered'])) : '' ?></td>
         <?php foreach ($lengths as $lid => $L): $here = (int)$lid === (int)$r['length_id'] && $s > 0; ?>
           <td class="r lenbox"><?= $here ? qty($b) : '' ?></td>
           <td class="r"><?= $here ? qty($b > 0 ? round($s / $b) : $r['pack_rate']) : '' ?></td>
@@ -96,7 +106,7 @@ $T = ['ordered' => 0, 'stems' => 0, 'boxes' => 0, 'balance' => 0, 'len' => array
         <?php endforeach; ?>
         <td class="r"><strong><?= qty($s) ?></strong></td>
         <td class="r"><?= qty($b) ?></td>
-        <td class="r <?= $i === 0 && $balance > 0 ? 'neg' : '' ?>"><?= $i === 0 ? ($balance > 0 ? qty($balance) . ' st' . ($balBoxes ? ' (≈' . qty(round($balBoxes, 1)) . ' bx)' : '') : '0') : '' ?></td>
+        <td class="r <?= $i === 0 && ($balance > 0 || ($isBox && $balBoxes > 0)) ? 'neg' : '' ?>"><?= $i === 0 ? ($isBox ? ($balBoxes > 0 ? qty($balBoxes) . ' bx' : '0') : ($balance > 0 ? qty($balance) . ' st' . ($balBoxes ? ' (≈' . qty(round($balBoxes, 1)) . ' bx)' : '') : '0')) : '' ?></td>
         <td class="muted"><?= $i === 0 ? e($remarks) : '' ?></td>
       </tr>
     <?php endforeach; endforeach; ?>

@@ -19,15 +19,15 @@ $total = 0; $stems = 0;
   </div></div>
 </div>
 <div class="table-wrap"><table class="t">
-  <thead><tr><th>#</th><th>Variety</th><th>Length</th><th>Order by</th><th class="r">Stems</th><th class="r">Price (<?= e($o['currency_code']) ?>)</th><th class="r">Amount</th></tr></thead>
+  <thead><tr><th>#</th><th>Variety</th><th>Length</th><th>Order by</th><th class="r">Ordered</th><th class="r">Price / stem (<?= e($o['currency_code']) ?>)</th><th class="r">Amount</th></tr></thead>
   <tbody>
-  <?php foreach ($lines as $i => $l): $amt = (float)$l['stems'] * (float)$l['selling_price']; $total += $amt; $stems += (int)$l['stems']; ?>
+  <?php $boxes = 0; foreach ($lines as $i => $l): $isBox = $l['unit'] === 'boxes'; $amt = (float)$l['stems'] * (float)$l['selling_price']; $total += $amt; $stems += (int)$l['stems']; if ($isBox) $boxes += (float)$l['boxes']; ?>
     <tr><td><?= $i + 1 ?></td><td><?= variety_img($l['variety_image']) ?><strong><?= e($l['variety']) ?></strong><?= $l['remarks'] ? '<br><span class="muted">' . e($l['remarks']) . '</span>' : '' ?></td><td><?= e($l['length']) ?> cm</td><td><?= e($l['order_by']) ?></td>
-      <td class="r"><?= qty($l['stems']) ?></td><td class="r"><?= money($l['selling_price'], 4) ?></td><td class="r"><?= money($amt) ?></td></tr>
+      <td class="r"><?= ordered_qty($l) ?></td><td class="r"><?= $l['sample_box_id'] ? 'Sample' : money($l['selling_price'], 4) ?></td><td class="r"><?= $isBox ? '<span class="muted">on confirmed stems</span>' : ($l['sample_box_id'] ? 'No charge' : money($amt)) ?></td></tr>
   <?php endforeach; ?>
   <?php if (!$lines): ?><tr><td colspan="7" class="c muted">No lines.</td></tr><?php endif; ?>
   </tbody>
-  <tfoot><tr><td colspan="4">Total</td><td class="r"><?= qty($stems) ?></td><td></td><td class="r"><?= e($o['currency_code']) ?> <?= money($total) ?></td></tr></tfoot>
+  <tfoot><tr><td colspan="4">Total</td><td class="r"><?= trim(($stems ? qty($stems) . ' stems' : '') . ($stems && $boxes ? ' + ' : '') . ($boxes ? qty($boxes) . ' boxes' : '')) ?></td><td></td><td class="r"><?= e($o['currency_code']) ?> <?= money($total) ?></td></tr></tfoot>
 </table></div>
 <?php if ($o['remarks']): ?><div class="note"><strong>Remarks:</strong> <?= e($o['remarks']) ?></div><?php endif; ?>
 <div class="note">Quantities are subject to farm confirmation. The final invoice is based on stems confirmed and delivered.</div>

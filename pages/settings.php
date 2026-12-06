@@ -11,6 +11,7 @@
           ['company_name', 'Company name', 6], ['company_tagline', 'Tagline', 6], ['company_address', 'Address', 12], ['company_email', 'Email', 4], ['company_email2', 'Second email', 4], ['company_phone', 'Cell / phone', 4],
           ['company_website', 'Website', 4], ['company_pin', 'KRA PIN / VAT no', 4], ['default_origin', 'Default airport of origin', 4], ['volumetric_divisor', 'Volumetric divisor (cm³/kg)', 4],
           ['kg_per_box', 'Net weight per box (kg)', 4], ['doc_accent', 'Document accent colour', 4],
+          ['fs_margin_pct', 'Freight Space: default margin %', 4], ['fs_origin', 'Freight Space: origin airport', 4],
         ] as [$k, $label, $col]): ?>
           <div class="col-md-<?= $col ?>"><label class="form-label"><?= e($label) ?></label>
             <input class="form-control" name="<?= $k ?>" <?= $k === 'doc_accent' ? 'type="color" style="height:38px"' : '' ?> value="<?= e(setting($k)) ?>"></div>

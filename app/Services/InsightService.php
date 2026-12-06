@@ -76,14 +76,11 @@ final class InsightService
                               WHERE fp.is_active = 1 AND COALESCE(fp.selling_price, sp.price) IS NOT NULL AND COALESCE(fp.selling_price, sp.price) < fp.buying_price");
         if ($neg) $out[] = ['bad', 'bi-tags', "$neg farm price(s) have a selling price below the buying price.", 'index.php?p=report&r=farm_price_list'];
 
-        // Freight space at risk
-        foreach (DB::all("SELECT b.booking_no, b.id, b.departure_date, b.capacity_kg, COALESCE(SUM(fa.chargeable_kg),0) sold
-                            FROM freight_bookings b LEFT JOIN freight_allocations fa ON fa.booking_id = b.id
-                           WHERE b.status = 'open' AND b.departure_date BETWEEN CURDATE() AND CURDATE() + INTERVAL 7 DAY
-                           GROUP BY b.id, b.booking_no, b.departure_date, b.capacity_kg HAVING sold / b.capacity_kg < 0.7") as $b) {
-            $out[] = ['warn', 'bi-airplane', sprintf('Booking %s departs %s with %s kg unsold (%.0f%% full).', $b['booking_no'], date('d M', strtotime($b['departure_date'])),
-                number_format((float)$b['capacity_kg'] - (float)$b['sold']), (float)$b['sold'] / (float)$b['capacity_kg'] * 100), 'index.php?p=freight_booking&id=' . $b['id']];
-        }
+        // Freight space: airline rates running out, quotes waiting for an answer
+        $exp = (int)DB::val('SELECT COUNT(*) FROM fs_rates WHERE is_active = 1 AND valid_to IS NOT NULL AND valid_to < CURDATE() + INTERVAL 7 DAY');
+        if ($exp) $out[] = ['warn', 'bi-airplane', "$exp airline rate(s) expire within a week (or already have) — refresh them so quotes stay right.", 'index.php?p=fs_rates'];
+        $wait = (int)DB::val("SELECT COUNT(*) FROM fs_quotes WHERE status = 'sent' AND quote_date < CURDATE() - INTERVAL 2 DAY");
+        if ($wait) $out[] = ['info', 'bi-chat-square-quote', "$wait freight quote(s) sent more than 2 days ago are still waiting for the client's answer.", 'index.php?p=fs_quotes'];
 
         // Farm invoices not yet captured
         $miss = (int)DB::val("SELECT COUNT(*) FROM farm_orders WHERE status='received' AND (farm_invoice_no IS NULL OR farm_invoice_no='') AND received_at < NOW() - INTERVAL 7 DAY");

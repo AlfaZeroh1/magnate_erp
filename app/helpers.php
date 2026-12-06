@@ -22,6 +22,16 @@ function price_fmt($n): string
     return preg_replace('/(\.\d\d\d*?)0+$/', '$1', number_format((float)($n ?? 0), 4, '.', ','));
 }
 
+/** What an order line asked for: "300" (stems) or "3 boxes" for a line ordered by boxes. */
+function ordered_qty(array $l): string
+{
+    if (($l['unit'] ?? 'stems') === 'boxes') {
+        $b = (float)($l['boxes'] ?? 0);
+        return qty($b) . ' box' . ($b == 1.0 ? '' : 'es');
+    }
+    return qty($l['stems'] ?? 0);
+}
+
 function qty($n): string
 {
     $n = (float)($n ?? 0);

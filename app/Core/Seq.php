@@ -9,6 +9,8 @@ namespace App\Core;
  *   invoice  INV260001    (yearly)  — shared by order invoices, other sales and freight invoices
  *   packing  PL260001 / consignment GL260001 (yearly)
  *   freight  FB260001     (yearly)
+ *   credit   CN260001     (yearly)  — credit notes
+ *   fs_quote FQ260001 / fs_invoice FI260001 (yearly) — Freight Space module, its own series
  */
 final class Seq
 {
@@ -17,6 +19,9 @@ final class Seq
         'invoice' => ['INV', true, 4],
         'packing' => ['PL',  true, 4],
         'freight' => ['FB',  true, 4],
+        'credit'  => ['CN',  true, 4],
+        'fs_quote'   => ['FQ', true, 4],
+        'fs_invoice' => ['FI', true, 4],
     ];
 
     /** Reserve and return the next number. Must run inside a transaction to be gap-free. */

@@ -17,12 +17,13 @@ final class PricingApi extends BaseApi
             'farm_list' => 'farm_prices.view', 'farm_save' => 'farm_prices.edit', 'farm_delete' => 'farm_prices.edit', 'farm_adjust' => 'farm_prices.edit',
             'farm_copy' => 'farm_prices.edit',
             'selling_list' => 'selling_prices.view', 'selling_save' => 'selling_prices.edit', 'selling_delete' => 'selling_prices.edit',
+            'matrix' => 'selling_prices.view', 'matrix_save' => 'selling_prices.edit', 'matrix_copy' => 'selling_prices.edit',
         ];
     }
 
     protected function readOnly(): array
     {
-        return ['farm_list', 'selling_list'];
+        return ['farm_list', 'selling_list', 'matrix'];
     }
 
     // ---------------- Farm prices ----------------
@@ -181,5 +182,96 @@ final class PricingApi extends BaseApi
         DB::delete('selling_prices', 'id = :id', ['id' => $this->req->int('id')]);
         Log::write('selling_price', $this->req->int('id'), 'delete', 'Removed a general selling price');
         return ['_message' => 'Selling price removed.'];
+    }
+
+    // ---------------- Price matrix: general list (customer 0) or one customer's own list ----------------
+    /**
+     * Every active variety x length with the price on the chosen list, the general price next to it and
+     * the farm buying range (same currency) as a guide.
+     */
+    protected function doMatrix(): array
+    {
+        $customer = $this->req->int('customer_id');
+        $cust = $customer ? DB::one('SELECT c.id, c.name, c.currency_id, cur.code AS currency FROM customers c JOIN currencies cur ON cur.id = c.currency_id WHERE c.id = :id', ['id' => $customer]) : null;
+        if ($customer && !$cust) throw new HttpException('Customer not found.', 404);
+        $lengths = DB::all('SELECT id, name FROM lengths WHERE is_active = 1 ORDER BY sort_order, name');
+        $varieties = DB::all('SELECT v.id, v.name, v.colour, v.image, pc.name AS category FROM varieties v LEFT JOIN product_categories pc ON pc.id = v.category_id WHERE v.is_active = 1 ORDER BY pc.name IS NULL, pc.name, v.name');
+        $general = [];
+        foreach (DB::all('SELECT sp.variety_id, sp.length_id, sp.price, sp.currency_id, c.code FROM selling_prices sp JOIN currencies c ON c.id = sp.currency_id') as $r) {
+            $general[$r['variety_id'] . '_' . $r['length_id']] = ['price' => (float)$r['price'], 'currency_id' => (int)$r['currency_id'], 'currency' => $r['code']];
+        }
+        $own = [];
+        if ($cust) {
+            foreach (DB::all('SELECT cp.variety_id, cp.length_id, cp.price, cp.currency_id, c.code, cp.updated_at FROM customer_prices cp JOIN currencies c ON c.id = cp.currency_id WHERE cp.customer_id = :c', ['c' => $customer]) as $r) {
+                $own[$r['variety_id'] . '_' . $r['length_id']] = ['price' => (float)$r['price'], 'currency_id' => (int)$r['currency_id'], 'currency' => $r['code'], 'updated_at' => $r['updated_at']];
+            }
+        }
+        $buy = [];
+        foreach (DB::all('SELECT fp.variety_id, fp.length_id, c.code, MIN(fp.buying_price) AS lo, MAX(fp.buying_price) AS hi, COUNT(*) AS n
+                            FROM farm_prices fp JOIN currencies c ON c.id = fp.currency_id JOIN farms f ON f.id = fp.farm_id
+                           WHERE fp.is_active = 1 AND f.is_active = 1 GROUP BY fp.variety_id, fp.length_id, c.code') as $r) {
+            $buy[$r['variety_id'] . '_' . $r['length_id']][] = $r['code'] . ' ' . rtrim(rtrim(number_format((float)$r['lo'], 4), '0'), '.')
+                . ((float)$r['hi'] !== (float)$r['lo'] ? '–' . rtrim(rtrim(number_format((float)$r['hi'], 4), '0'), '.') : '') . ' (' . $r['n'] . ' farm' . ($r['n'] > 1 ? 's' : '') . ')';
+        }
+        return [
+            'customer' => $cust, 'lengths' => $lengths, 'varieties' => $varieties,
+            'prices' => $cust ? $own : $general, 'general' => $general, 'buy' => $buy,
+            'default_currency_id' => $cust ? (int)$cust['currency_id'] : (int)(DB::val("SELECT id FROM currencies WHERE code = 'USD'") ?: \App\Core\Fx::baseId()),
+        ];
+    }
+
+    /** Save changed cells: [{variety_id, length_id, price}] — an empty price removes the cell from the list. */
+    protected function doMatrixSave(): array
+    {
+        $customer = $this->req->int('customer_id');
+        $currency = $this->req->int('currency_id');
+        if (!$currency) throw HttpException::validation(['currency_id' => 'Choose a currency.']);
+        if ($customer && !DB::val('SELECT id FROM customers WHERE id = :id', ['id' => $customer])) throw new HttpException('Customer not found.', 404);
+        $set = 0; $removed = 0;
+        DB::tx(function () use ($customer, $currency, &$set, &$removed) {
+            foreach ($this->req->arr('cells') as $c) {
+                $v = (int)($c['variety_id'] ?? 0); $l = (int)($c['length_id'] ?? 0);
+                if ($v <= 0 || $l <= 0) continue;
+                $raw = trim((string)($c['price'] ?? ''));
+                if ($raw === '') {
+                    $removed += $customer
+                        ? DB::run('DELETE FROM customer_prices WHERE customer_id = :c AND variety_id = :v AND length_id = :l', ['c' => $customer, 'v' => $v, 'l' => $l])->rowCount()
+                        : DB::run('DELETE FROM selling_prices WHERE variety_id = :v AND length_id = :l', ['v' => $v, 'l' => $l])->rowCount();
+                    continue;
+                }
+                $price = (float)$raw;
+                if (!is_numeric($raw) || $price < 0) throw HttpException::validation(["p_{$v}_{$l}" => 'Invalid price.'], 'Prices must be numbers of 0 or more.');
+                if ($customer) {
+                    DB::run('INSERT INTO customer_prices (customer_id, variety_id, length_id, price, currency_id, updated_by) VALUES (:c, :v, :l, :p, :cur, :u)
+                             ON DUPLICATE KEY UPDATE price = VALUES(price), currency_id = VALUES(currency_id), updated_by = VALUES(updated_by)',
+                        ['c' => $customer, 'v' => $v, 'l' => $l, 'p' => $price, 'cur' => $currency, 'u' => Auth::id()]);
+                } else {
+                    DB::run('INSERT INTO selling_prices (variety_id, length_id, price, currency_id, updated_by) VALUES (:v, :l, :p, :cur, :u)
+                             ON DUPLICATE KEY UPDATE price = VALUES(price), currency_id = VALUES(currency_id), updated_by = VALUES(updated_by)',
+                        ['v' => $v, 'l' => $l, 'p' => $price, 'cur' => $currency, 'u' => Auth::id()]);
+                }
+                $set++;
+            }
+            $who = $customer ? DB::val('SELECT name FROM customers WHERE id = :id', ['id' => $customer]) : 'general list';
+            Log::write($customer ? 'customer_price' : 'selling_price', $customer ?: null, 'matrix', "Selling prices for $who: $set set, $removed removed");
+        });
+        return ['_message' => "$set price(s) saved" . ($removed ? ", $removed removed" : '') . '.'];
+    }
+
+    /** Start a customer's list from the general list or from another customer (existing cells are kept unless overwrite). */
+    protected function doMatrixCopy(): array
+    {
+        $to = $this->req->int('customer_id');
+        $from = $this->req->int('from_customer_id');
+        $overwrite = $this->req->bool('overwrite');
+        if (!$to || $to === $from) throw new HttpException('Choose the customer to copy into.', 422);
+        $verb = $overwrite ? 'REPLACE' : 'INSERT IGNORE';
+        $n = $from
+            ? DB::run("$verb INTO customer_prices (customer_id, variety_id, length_id, price, currency_id, updated_by)
+                       SELECT :to, variety_id, length_id, price, currency_id, :u FROM customer_prices WHERE customer_id = :from", ['to' => $to, 'from' => $from, 'u' => Auth::id()])->rowCount()
+            : DB::run("$verb INTO customer_prices (customer_id, variety_id, length_id, price, currency_id, updated_by)
+                       SELECT :to, variety_id, length_id, price, currency_id, :u FROM selling_prices", ['to' => $to, 'u' => Auth::id()])->rowCount();
+        Log::write('customer_price', $to, 'copy', "Copied $n price(s) into a customer price list");
+        return ['_message' => "$n price(s) copied."];
     }
 }

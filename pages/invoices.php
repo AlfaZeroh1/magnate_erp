@@ -1,3 +1,4 @@
+<?php $pageScripts = ['credit_note.js']; ?>
 <div class="page-head">
   <div class="title"><div class="ico"><i class="bi bi-receipt"></i></div>
     <div><h2>Invoices</h2><div class="sub">Order invoices, other sales and freight invoices share one number series.</div></div></div>
@@ -31,10 +32,11 @@
       { data: 'bill_to', render: (v, t, r) => t === 'display' ? esc(v) + (r.customer !== v ? `<div class="small text-secondary">for ${esc(r.customer)}</div>` : '') : v },
       { data: null, render: (r) => r.order_no ? `<a href="index.php?p=order&id=${r.order_id}">${esc(r.order_no)}</a>` : (r.booking_no ? esc(r.booking_no) : '') },
       { data: 'total', className: 'num', render: (v, t, r) => t === 'display' ? `<span class="small text-secondary">${esc(r.currency)}</span> ${fmt.money(v)}` : v },
-      { data: 'other_costs', className: 'num', render: (v, t, r) => +v ? `${fmt.money(v)}` : '' },
+      { data: 'other_costs', className: 'num', render: (v, t, r) => (+v ? `${fmt.money(v)}` : '') + (+r.credited ? `<div class="small text-danger" title="Credit notes">− ${fmt.money(r.credited)} credited</div>` : '') },
       { data: 'base_total', className: 'num', render: (v, t) => t === 'display' ? fmt.money(v) : v },
       { data: 'status', render: (v) => v === 'open' ? '<span class="pill pill-success">Open</span>' : '<span class="pill pill-danger">Void</span>' },
       { data: null, orderable: false, className: 'actions', render: (r) => `<a class="btn btn-sm btn-light" target="_blank" href="print.php?doc=invoice&id=${r.id}" title="Print"><i class="bi bi-printer"></i></a>
+          ${r.status === 'open' && can('invoices.credit') ? `<button class="btn btn-sm btn-light" data-credit="${r.id}" title="Credit note"><i class="bi bi-receipt-cutoff"></i></button>` : ''}
           ${r.status === 'open' && can('invoices.void') ? `<button class="btn btn-sm btn-light text-danger" data-void="${r.id}" data-no="${esc(r.invoice_no)}" title="Void"><i class="bi bi-x-circle"></i></button>` : ''}` }
     ],
     order: [[2, 'desc']],
@@ -44,6 +46,7 @@
     }
   });
   $('#fKind,#fStatus,#fFrom,#fTo,#fCust').on('change', () => dt.ajax.reload());
+  $('#invTable').on('click', '[data-credit]', function () { App.creditNoteModal($(this).data('credit'), () => dt.ajax.reload(null, false)); });
   $('#invTable').on('click', '[data-void]', async function () {
     const reason = await confirm({ title: 'Void invoice ' + $(this).data('no') + '?', text: 'An order invoice sends the order back to packing so it can be corrected and re-invoiced. The number is not reused.', input: 'text', inputLabel: 'Reason', icon: 'warning', confirmText: 'Void invoice', danger: true });
     if (reason) { await api('invoices.void', { id: $(this).data('void'), reason }).catch(() => {}); dt.ajax.reload(); }

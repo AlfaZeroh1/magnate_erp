@@ -28,9 +28,12 @@ $pages = [
     'order'          => ['order.php',          'orders.view',         'Order',              'bi-flower1'],
     'packing_lists'  => ['packing_lists.php',  'packing.view',        'Packing Lists',      'bi-box-seam'],
     'invoices'       => ['invoices.php',       'invoices.view',       'Invoices',           'bi-receipt'],
+    'credit_notes'   => ['credit_notes.php',   'invoices.view',       'Credit Notes',       'bi-receipt-cutoff'],
     'farm_records'   => ['farm_records.php',   'farm_records.view',   'Farm Records',       'bi-journal-text'],
-    'freight'        => ['freight.php',        'freight.view',        'Freight Space',      'bi-airplane'],
-    'freight_booking'=> ['freight_booking.php','freight.view',        'Freight Booking',    'bi-airplane'],
+    'fs_quotes'      => ['fs_quotes.php',      'freight.view',        'Freight Quotations', 'bi-chat-square-quote'],
+    'fs_quote'       => ['fs_quote.php',       'freight.view',        'Freight Quotation',  'bi-chat-square-quote'],
+    'fs_finder'      => ['fs_finder.php',      'freight.view',        'Rate Finder',        'bi-search'],
+    'fs_setup'       => ['fs_setup.php',       'freight.view',        'Airlines & Routes',  'bi-sliders'],
     'statements'     => ['statements.php',     'statements.view',     'Statements',         'bi-file-earmark-ruled'],
     'reports'        => ['reports.php',        'reports.view',        'Reports',            'bi-bar-chart-line'],
     'report'         => ['report.php',         'reports.view',        'Report',             'bi-bar-chart-line'],
@@ -46,7 +49,8 @@ $pages = [
     'profile'        => ['profile.php',        null,                  'My Profile',         'bi-person-circle'],
 ];
 // Generic CRUD pages driven by Resources.php
-foreach (['customers', 'farms', 'shipping_agents', 'varieties', 'customer_payments', 'farm_payments', 'agent_payments', 'other_sales', 'other_costs', 'expenses'] as $res) {
+foreach (['customers', 'farms', 'shipping_agents', 'varieties', 'customer_payments', 'farm_payments', 'agent_payments', 'other_sales', 'other_costs', 'expenses',
+          'fs_rates', 'fs_clients', 'fs_shipments', 'fs_receipts', 'fs_airline_payments'] as $res) {
     $def = Resources::get($res);
     $pages[$res] = ['resource.php', $def['perm']['view'], $def['title'], $def['icon']];
 }

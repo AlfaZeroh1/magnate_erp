@@ -22,6 +22,7 @@ final class OrdersApi extends BaseApi
             'delete' => 'orders.delete',
             'duplicate' => 'orders.create',
             'line_save' => 'orders.edit', 'line_delete' => 'orders.edit',
+            'sample_save' => 'orders.edit', 'sample_delete' => 'orders.edit',
             'send' => 'orders.edit',
             'confirm_save' => 'orders.confirm', 'confirm_complete' => 'orders.confirm',
             'receive_save' => 'orders.receive', 'receive_complete' => 'orders.receive',
@@ -83,6 +84,8 @@ final class OrdersApi extends BaseApi
         return [
             'order'       => $order,
             'lines'       => OS::lines((int)$order['id']),
+            'samples'     => OS::samples((int)$order['id']),
+            'weights'     => $stageIdx >= 2 ? OS::weights($order) : null,
             'farm_orders' => OS::farmOrders((int)$order['id']),
             'packing'     => DB::one('SELECT pl.*, dp.name AS drop_point FROM packing_lists pl LEFT JOIN drop_points dp ON dp.id = pl.drop_point_id WHERE pl.order_id = :o', ['o' => $order['id']]),
             'invoice'     => DB::one("SELECT * FROM invoices WHERE order_id = :o AND kind = 'order' ORDER BY status = 'open' DESC, id DESC LIMIT 1", ['o' => $order['id']]),
@@ -93,12 +96,14 @@ final class OrdersApi extends BaseApi
             'other_costs' => DB::all('SELECT coc.cost_date, coc.details, coc.selling_price, coc.buying_price, c.code AS currency, coc.selling_base, coc.buying_base, i.invoice_no
                                         FROM customer_other_costs coc JOIN invoices i ON i.id = coc.invoice_id JOIN currencies c ON c.id = coc.currency_id
                                        WHERE i.order_id = :o ORDER BY coc.cost_date', ['o' => $order['id']]),
+            'credit_notes' => DB::all('SELECT cn.id, cn.credit_note_no, cn.credit_date, cn.reason, cn.total, cn.base_total, cn.farm_base_total, cn.status, c.code AS currency
+                                         FROM credit_notes cn JOIN currencies c ON c.id = cn.currency_id WHERE cn.order_id = :o ORDER BY cn.credit_date, cn.id', ['o' => $order['id']]),
             'kg_per_box'  => (float)(setting('kg_per_box') ?: 15),
             'editable'    => $stageIdx <= 1 && Auth::can('orders.edit'),
             'can' => [
                 'edit' => Auth::can('orders.edit'), 'confirm' => Auth::can('orders.confirm'), 'receive' => Auth::can('orders.receive'),
                 'pack' => Auth::can('orders.pack'), 'invoice' => Auth::can('orders.invoice'), 'reopen' => Auth::can('orders.reopen'),
-                'delete' => Auth::can('orders.delete'), 'expenses' => Auth::can('expenses.create'),
+                'delete' => Auth::can('orders.delete'), 'expenses' => Auth::can('expenses.create'), 'credit' => Auth::can('invoices.credit'),
             ],
         ];
     }
@@ -110,14 +115,21 @@ final class OrdersApi extends BaseApi
                          WHERE al.order_id = :o ORDER BY al.created_at, al.id", ['o' => $this->req->int('id')]);
     }
 
-    /** Default selling price (converted to the order currency) and farms that price this variety/length. */
+    /**
+     * Default selling price for a new line, converted to the order currency:
+     * the customer's own price list first, then the general list, then a farm-specific selling price.
+     * Also returns the farms that price this variety/length.
+     */
     protected function doPriceHint(): array
     {
         $variety = $this->req->int('variety_id');
         $length = $this->req->int('length_id');
+        $customer = $this->req->int('customer_id');
         $orderCur = $this->req->int('currency_id') ?: Fx::baseId();
         $date = $this->req->date('date') ?? date('Y-m-d');
 
+        $cp = $customer ? DB::one('SELECT cp.price, cp.currency_id, c.code, cu.name AS customer FROM customer_prices cp JOIN currencies c ON c.id = cp.currency_id JOIN customers cu ON cu.id = cp.customer_id
+                                    WHERE cp.customer_id = :cu AND cp.variety_id = :v AND cp.length_id = :l', ['cu' => $customer, 'v' => $variety, 'l' => $length]) : null;
         $sp = DB::one('SELECT sp.price, sp.currency_id, c.code FROM selling_prices sp JOIN currencies c ON c.id = sp.currency_id
                         WHERE sp.variety_id = :v AND sp.length_id = :l', ['v' => $variety, 'l' => $length]);
         $farms = DB::all('SELECT fp.farm_id, f.name AS farm, fp.buying_price, fp.selling_price, fp.currency_id, c.code AS currency_code
@@ -125,11 +137,15 @@ final class OrdersApi extends BaseApi
                            WHERE fp.variety_id = :v AND fp.length_id = :l AND fp.is_active = 1 AND f.is_active = 1
                            ORDER BY fp.buying_price', ['v' => $variety, 'l' => $length]);
 
+        $fmtP = fn($p) => rtrim(rtrim(number_format((float)$p, 4), '0'), '.');
         $selling = null; $source = null;
         try {
-            if ($sp) {
+            if ($cp) {
+                $selling = Fx::convert((float)$cp['price'], (int)$cp['currency_id'], $orderCur, $date);
+                $source = 'Customer price list (' . $cp['customer'] . ') ' . $cp['code'] . ' ' . $fmtP($cp['price']);
+            } elseif ($sp) {
                 $selling = Fx::convert((float)$sp['price'], (int)$sp['currency_id'], $orderCur, $date);
-                $source = 'General selling price ' . $sp['code'] . ' ' . rtrim(rtrim(number_format((float)$sp['price'], 4), '0'), '.');
+                $source = 'General selling price ' . $sp['code'] . ' ' . $fmtP($sp['price']) . ($customer ? ' — no price on this customer\'s list' : '');
             } else {
                 foreach ($farms as $f) {
                     if ($f['selling_price'] !== null) {
@@ -224,17 +240,24 @@ final class OrdersApi extends BaseApi
                 'currency_id' => $src['currency_id'], 'exchange_rate' => Fx::rateOrFail((int)$src['currency_id'], $orderDate),
                 'stage' => 'draft', 'remarks' => $src['remarks'], 'created_by' => Auth::id(),
             ]);
+            $sampleMap = [];
+            foreach (OS::samples((int)$src['id']) as $sb) {
+                $sampleMap[$sb['id']] = DB::insert('sample_boxes', ['order_id' => $id, 'farm_id' => $sb['farm_id'], 'label' => $sb['label'], 'boxes' => $sb['boxes'],
+                    'order_by_id' => $sb['order_by_id'], 'remarks' => $sb['remarks'], 'created_by' => Auth::id()]);
+            }
             foreach (OS::lines((int)$src['id']) as $l) {
                 $lineId = DB::insert('order_lines', [
                     'order_id' => $id, 'variety_id' => $l['variety_id'], 'length_id' => $l['length_id'], 'order_by_id' => $l['order_by_id'],
-                    'stems' => $l['stems'], 'selling_price' => $l['selling_price'], 'remarks' => $l['remarks'], 'created_by' => Auth::id(),
+                    'unit' => $l['unit'], 'stems' => $l['unit'] === 'boxes' ? 0 : $l['stems'], 'boxes' => $l['boxes'],
+                    'selling_price' => $l['sample_box_id'] ? 0 : $l['selling_price'], 'sample_box_id' => $l['sample_box_id'] ? ($sampleMap[$l['sample_box_id']] ?? null) : null,
+                    'remarks' => $l['remarks'], 'created_by' => Auth::id(),
                 ]);
                 foreach ($l['allocations'] as $a) {
                     $fp = DB::one('SELECT buying_price, currency_id FROM farm_prices WHERE farm_id = :f AND variety_id = :v AND length_id = :l',
                         ['f' => $a['farm_id'], 'v' => $l['variety_id'], 'l' => $l['length_id']]);
                     DB::insert('line_allocations', [
-                        'order_line_id' => $lineId, 'farm_id' => $a['farm_id'], 'allocated_stems' => $a['allocated_stems'],
-                        'buying_price' => $fp['buying_price'] ?? $a['buying_price'], 'currency_id' => $fp['currency_id'] ?? $a['currency_id'],
+                        'order_line_id' => $lineId, 'farm_id' => $a['farm_id'], 'allocated_stems' => $a['allocated_stems'], 'allocated_boxes' => $a['allocated_boxes'],
+                        'buying_price' => $l['sample_box_id'] ? $a['buying_price'] : ($fp['buying_price'] ?? $a['buying_price']), 'currency_id' => $fp['currency_id'] ?? $a['currency_id'],
                     ]);
                 }
             }
@@ -252,36 +275,47 @@ final class OrdersApi extends BaseApi
         $order = OS::find($this->req->int('order_id'));
         OS::requireStage($order, ['draft', 'sourcing'], 'change lines');
         $lineId = $this->req->int('line_id');
+        if ($lineId && DB::val('SELECT sample_box_id FROM order_lines WHERE id = :id', ['id' => $lineId])) {
+            throw new HttpException('This line is part of a sample box — edit the sample box instead.', 409);
+        }
+        $byBoxes = $this->req->str('unit') === 'boxes';
         $errors = [];
         $line = [
             'variety_id'    => $this->req->intOrNull('variety_id'),
             'length_id'     => $this->req->intOrNull('length_id'),
             'order_by_id'   => $this->req->intOrNull('order_by_id'),
-            'stems'         => $this->req->int('stems'),
+            'unit'          => $byBoxes ? 'boxes' : 'stems',
+            // box lines get their stems from the farms' pack rates at confirmation
+            'stems'         => $byBoxes ? 0 : $this->req->int('stems'),
+            'boxes'         => $byBoxes ? round($this->req->num('boxes'), 2) : null,
             'selling_price' => $this->req->num('selling_price'),
             'remarks'       => $this->req->strOrNull('remarks'),
         ];
         if (!$line['variety_id']) $errors['variety_id'] = 'Choose a variety.';
         if (!$line['length_id']) $errors['length_id'] = 'Choose a length.';
-        if ($line['stems'] <= 0) $errors['stems'] = 'Stems must be more than zero.';
+        if ($byBoxes && $line['boxes'] <= 0) $errors['boxes'] = 'Boxes must be more than zero.';
+        if (!$byBoxes && $line['stems'] <= 0) $errors['stems'] = 'Stems must be more than zero.';
         if ($line['selling_price'] < 0) $errors['selling_price'] = 'Price cannot be negative.';
 
         $allocs = [];
         $seen = [];
         foreach ($this->req->arr('allocations') as $a) {
             $farm = (int)($a['farm_id'] ?? 0);
-            $qty = (int)($a['allocated_stems'] ?? 0);
+            $qty = $byBoxes ? round((float)($a['allocated_boxes'] ?? 0), 2) : (int)($a['allocated_stems'] ?? 0);
             if ($farm <= 0 || $qty <= 0) continue;
             if (isset($seen[$farm])) { $errors['allocations'] = 'Each farm can appear only once per line.'; break; }
             $seen[$farm] = true;
-            $allocs[] = ['farm_id' => $farm, 'allocated_stems' => $qty, 'buying_price' => max(0, (float)($a['buying_price'] ?? 0)), 'currency_id' => (int)($a['currency_id'] ?? 0)];
+            $allocs[] = ['farm_id' => $farm, 'allocated_stems' => $byBoxes ? 0 : $qty, 'allocated_boxes' => $byBoxes ? $qty : null,
+                         'buying_price' => max(0, (float)($a['buying_price'] ?? 0)), 'currency_id' => (int)($a['currency_id'] ?? 0)];
         }
-        $sum = array_sum(array_column($allocs, 'allocated_stems'));
-        if (!$allocs) $errors['allocations'] = 'Allocate the stems to at least one farm.';
-        elseif ($sum !== $line['stems']) $errors['allocations'] = "Allocated stems ($sum) must equal ordered stems ({$line['stems']}).";
+        $sum = round(array_sum(array_column($allocs, $byBoxes ? 'allocated_boxes' : 'allocated_stems')), 2);
+        $want = $byBoxes ? $line['boxes'] : $line['stems'];
+        $unitLabel = $byBoxes ? 'boxes' : 'stems';
+        if (!$allocs) $errors['allocations'] = "Allocate the $unitLabel to at least one farm.";
+        elseif (abs($sum - $want) > 0.001) $errors['allocations'] = "Allocated $unitLabel ($sum) must equal ordered $unitLabel ($want).";
         if ($errors) throw HttpException::validation($errors);
 
-        $id = DB::tx(function () use ($order, $lineId, $line, $allocs) {
+        $id = DB::tx(function () use ($order, $lineId, $line, $allocs, $byBoxes) {
             if ($lineId) {
                 $exists = DB::val('SELECT id FROM order_lines WHERE id = :id AND order_id = :o', ['id' => $lineId, 'o' => $order['id']]);
                 if (!$exists) throw new HttpException('Line not found.', 404);
@@ -310,10 +344,79 @@ final class OrdersApi extends BaseApi
             OS::syncFarmOrders($order);
             $v = DB::val('SELECT name FROM varieties WHERE id = :id', ['id' => $line['variety_id']]);
             $len = DB::val('SELECT name FROM lengths WHERE id = :id', ['id' => $line['length_id']]);
-            Log::write('order_line', $lineId, 'save', sprintf('Line %s %s: %s stems across %d farm(s)', $v, $len, number_format($line['stems']), count($allocs)), (int)$order['id']);
+            Log::write('order_line', $lineId, 'save', sprintf('Line %s %s: %s across %d farm(s)', $v, $len,
+                $byBoxes ? qty($line['boxes']) . ' boxes' : number_format($line['stems']) . ' stems', count($allocs)), (int)$order['id']);
             return $lineId;
         });
         return ['id' => $id, '_message' => 'Line saved.'];
+    }
+
+    /**
+     * A sample box from one farm: label, boxes and its contents (variety, length, stems).
+     * Contents are order lines priced at zero, fully allocated to the farm, so they flow through
+     * farm order, confirmation, delivery check, packing list and invoice (at no charge) like any other line.
+     */
+    protected function doSampleSave(): array
+    {
+        $order = OS::find($this->req->int('order_id'));
+        OS::requireStage($order, ['draft', 'sourcing'], 'change sample boxes');
+        $sbId = $this->req->int('id');
+        $farm = $this->req->int('farm_id');
+        $box = [
+            'farm_id' => $farm, 'label' => $this->req->str('label') ?: 'Sample box', 'boxes' => max(0.01, round($this->req->num('boxes') ?: 1, 2)),
+            'order_by_id' => $this->req->intOrNull('order_by_id'), 'remarks' => $this->req->strOrNull('remarks'),
+        ];
+        $errors = [];
+        if (!$farm) $errors['farm_id'] = 'Choose the farm sending the sample box.';
+        $items = [];
+        foreach ($this->req->arr('items') as $it) {
+            $v = (int)($it['variety_id'] ?? 0); $l = (int)($it['length_id'] ?? 0); $st = (int)($it['stems'] ?? 0);
+            if (!$v && !$l && !$st) continue;
+            if (!$v || !$l || $st <= 0) { $errors['items'] = 'Every content line needs a variety, a length and stems.'; break; }
+            $items[] = ['variety_id' => $v, 'length_id' => $l, 'stems' => $st, 'buying_price' => max(0, (float)($it['buying_price'] ?? 0))];
+        }
+        if (!$items && empty($errors['items'])) $errors['items'] = 'Add what is in the sample box.';
+        if ($errors) throw HttpException::validation($errors);
+        $farmCur = (int)DB::val('SELECT currency_id FROM farms WHERE id = :f', ['f' => $farm]);
+
+        $id = DB::tx(function () use ($order, $sbId, $box, $items, $farmCur) {
+            if ($sbId) {
+                if (!DB::val('SELECT id FROM sample_boxes WHERE id = :id AND order_id = :o', ['id' => $sbId, 'o' => $order['id']])) throw new HttpException('Sample box not found.', 404);
+                DB::update('sample_boxes', $box, 'id = :id', ['id' => $sbId]);
+                DB::delete('order_lines', 'sample_box_id = :sb', ['sb' => $sbId]);   // contents are rebuilt
+            } else {
+                $sbId = DB::insert('sample_boxes', $box + ['order_id' => $order['id'], 'created_by' => Auth::id()]);
+            }
+            foreach ($items as $it) {
+                $lineId = DB::insert('order_lines', [
+                    'order_id' => $order['id'], 'variety_id' => $it['variety_id'], 'length_id' => $it['length_id'], 'order_by_id' => $box['order_by_id'],
+                    'unit' => 'stems', 'stems' => $it['stems'], 'selling_price' => 0, 'sample_box_id' => $sbId,
+                    'remarks' => 'Sample box: ' . $box['label'], 'created_by' => Auth::id(),
+                ]);
+                DB::insert('line_allocations', [
+                    'order_line_id' => $lineId, 'farm_id' => $box['farm_id'], 'allocated_stems' => $it['stems'],
+                    'buying_price' => $it['buying_price'], 'currency_id' => $farmCur,
+                ]);
+            }
+            OS::syncFarmOrders($order);
+            Log::write('sample_box', $sbId, 'save', sprintf('Sample box "%s" (%s box) with %d variety line(s), no charge', $box['label'], qty($box['boxes']), count($items)), (int)$order['id']);
+            return $sbId;
+        });
+        return ['id' => $id, '_message' => 'Sample box saved.'];
+    }
+
+    protected function doSampleDelete(): array
+    {
+        $sb = DB::one('SELECT * FROM sample_boxes WHERE id = :id', ['id' => $this->req->int('id')]);
+        if (!$sb) throw new HttpException('Sample box not found.', 404);
+        $order = OS::find((int)$sb['order_id']);
+        OS::requireStage($order, ['draft', 'sourcing'], 'remove sample boxes');
+        DB::tx(function () use ($sb, $order) {
+            DB::delete('sample_boxes', 'id = :id', ['id' => $sb['id']]);   // contents cascade
+            OS::syncFarmOrders($order);
+            Log::write('sample_box', (int)$sb['id'], 'delete', "Removed sample box \"{$sb['label']}\"", (int)$order['id']);
+        });
+        return ['_message' => 'Sample box removed.'];
     }
 
     protected function doLineDelete(): array
@@ -322,6 +425,7 @@ final class OrdersApi extends BaseApi
         if (!$line) throw new HttpException('Line not found.', 404);
         $order = OS::find((int)$line['order_id']);
         OS::requireStage($order, ['draft', 'sourcing'], 'delete lines');
+        if ($line['sample_box_id']) throw new HttpException('This line is part of a sample box — edit or remove the sample box instead.', 409);
         DB::tx(function () use ($line, $order) {
             DB::delete('order_lines', 'id = :id', ['id' => $line['id']]);
             OS::syncFarmOrders($order);
@@ -356,16 +460,28 @@ final class OrdersApi extends BaseApi
             foreach ($rows as $r) {
                 $id = (int)($r['id'] ?? 0);
                 if (!isset($valid[$id])) continue;
+                $a = DB::one('SELECT la.allocated_stems, la.allocated_boxes, la.buying_price, ol.unit FROM line_allocations la JOIN order_lines ol ON ol.id = la.order_line_id WHERE la.id = :id', ['id' => $id]);
                 $confirmed = ($r['confirmed_stems'] ?? '') === '' ? null : max(0, (int)$r['confirmed_stems']);
-                $alloc = (int)DB::val('SELECT allocated_stems FROM line_allocations WHERE id = :id', ['id' => $id]);
-                if ($confirmed !== null && $confirmed > $alloc) {
-                    throw HttpException::validation(["c_$id" => "Confirmed ($confirmed) is more than allocated ($alloc)."], 'A farm cannot confirm more than it was asked for. Increase the allocation on the line first.');
-                }
                 $packRate = ($r['pack_rate'] ?? '') === '' ? null : max(0, (float)$r['pack_rate']);
                 $boxes = ($r['confirmed_boxes'] ?? '') === '' ? null : max(0, (float)$r['confirmed_boxes']);
-                if ($boxes === null && $packRate && $confirmed !== null) $boxes = round($confirmed / $packRate, 2);
+                if ($a['unit'] === 'boxes') {
+                    // ordered in boxes: the farm confirms boxes and its pack rate; stems follow
+                    if ($boxes !== null && $boxes > (float)$a['allocated_boxes'] + 0.001) {
+                        throw HttpException::validation(["c_$id" => 'Confirmed boxes (' . qty($boxes) . ') are more than asked (' . qty($a['allocated_boxes']) . ').'], 'A farm cannot confirm more boxes than it was asked for. Increase the allocation on the line first.');
+                    }
+                    if ($confirmed === null && $boxes !== null && $packRate) $confirmed = (int)round($boxes * $packRate);
+                    if ($boxes !== null && (float)$boxes === 0.0) $confirmed = 0;
+                } else {
+                    $alloc = (int)$a['allocated_stems'];
+                    if ($confirmed !== null && $confirmed > $alloc) {
+                        throw HttpException::validation(["c_$id" => "Confirmed ($confirmed) is more than allocated ($alloc)."], 'A farm cannot confirm more than it was asked for. Increase the allocation on the line first.');
+                    }
+                    if ($boxes === null && $packRate && $confirmed !== null) $boxes = round($confirmed / $packRate, 2);
+                }
+                // the farm's own price as it came back on its confirmation (offers included); blank keeps the list price
+                $price = ($r['buying_price'] ?? '') === '' ? (float)$a['buying_price'] : max(0, (float)$r['buying_price']);
                 DB::update('line_allocations', [
-                    'confirmed_stems' => $confirmed, 'pack_rate' => $packRate, 'confirmed_boxes' => $boxes,
+                    'confirmed_stems' => $confirmed, 'pack_rate' => $packRate, 'confirmed_boxes' => $boxes, 'buying_price' => $price,
                     'confirmed_at' => $confirmed === null ? null : date('Y-m-d H:i:s'),
                 ], 'id = :id', ['id' => $id]);
                 $n++;

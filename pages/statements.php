@@ -48,7 +48,7 @@ $preId = (int)($_GET['id'] ?? 0);
     try {
       const s = await get('statements.get', { type, id, from: $('#stFrom').val(), to: $('#stTo').val(), currency_id: $('#stCur').val() });
       const q = new URLSearchParams({ doc: 'statement', type, id, from: $('#stFrom').val(), to: $('#stTo').val(), currency_id: $('#stCur').val() });
-      const docLink = (l) => l.doc === 'invoice' ? `<a target="_blank" href="print.php?doc=invoice&id=${l.doc_id}">${esc(l.ref)}</a>` : (l.doc === 'receipt' ? `<a target="_blank" href="print.php?doc=receipt&id=${l.doc_id}">${esc(l.ref)}</a>` : (l.doc === 'farm_order' ? `<a href="index.php?p=order&id=${l.doc_id}">${esc(l.ref)}</a>` : esc(l.ref)));
+      const docLink = (l) => ['invoice', 'credit_note'].includes(l.doc) ? `<a target="_blank" href="print.php?doc=${l.doc}&id=${l.doc_id}">${esc(l.ref)}</a>` : (l.doc === 'receipt' ? `<a target="_blank" href="print.php?doc=receipt&id=${l.doc_id}">${esc(l.ref)}</a>` : (l.doc === 'farm_order' ? `<a href="index.php?p=order&id=${l.doc_id}">${esc(l.ref)}</a>` : esc(l.ref)));
       $('#stBody').html(`
         <div class="row g-3 mb-3">
           ${[['Opening', s.opening], [s.labels.charge, s.charges], [s.labels.payment, s.payments], [s.labels.balance, s.closing]].map(([l, v], i) => `<div class="col-6 col-lg-3"><div class="card kpi"><div class="card-body"><div class="label">${esc(l)}</div><div class="value ${i === 3 ? (v > 0 ? 'text-danger' : 'text-success') : ''}">${esc(s.currency)} ${fmt.money(v)}</div></div></div></div>`).join('')}

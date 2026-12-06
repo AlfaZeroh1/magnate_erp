@@ -13,13 +13,13 @@ use App\Core\HttpException;
  * using the rate stored on the transaction and the statement currency's rate on that date.
  *
  * "charge" increases the balance (invoice to a customer / bill from a farm or agent),
- * "payment" reduces it. A positive closing balance = they owe us (customer) or we owe them (farm/agent).
+ * "payment" and "credit" (credit notes; farm charge-backs) reduce it. A positive closing balance = they owe us (customer) or we owe them (farm/agent).
  */
 final class StatementService
 {
     public const TYPES = [
-        'customer' => ['customers', 'Customer statement', 'Invoiced', 'Received', 'Balance due to us'],
-        'farm'     => ['farms', 'Farm statement', 'Billed', 'Paid', 'Balance we owe'],
+        'customer' => ['customers', 'Customer statement', 'Invoiced', 'Received / credited', 'Balance due to us'],
+        'farm'     => ['farms', 'Farm statement', 'Billed', 'Paid / charged back', 'Balance we owe'],
         'agent'    => ['shipping_agents', 'Shipping agent statement', 'Billed', 'Paid', 'Balance we owe'],
     ];
 
@@ -49,6 +49,10 @@ final class StatementService
                   FROM customer_other_costs coc JOIN invoices i ON i.id = coc.invoice_id JOIN currencies c ON c.id = coc.currency_id
                  WHERE coc.customer_id = :id AND i.status = 'open' AND coc.cost_date <= :to
                 UNION ALL
+                SELECT cn.credit_date, cn.credit_note_no, CONCAT('Credit note on ', i.invoice_no, ' · ', cn.reason), 'credit', cn.total, cn.currency_id, c.code, cn.exchange_rate, cn.id, 'credit_note'
+                  FROM credit_notes cn JOIN currencies c ON c.id = cn.currency_id JOIN invoices i ON i.id = cn.invoice_id
+                 WHERE cn.customer_id = :id AND cn.status = 'open' AND cn.credit_date <= :to
+                UNION ALL
                 SELECT cp.payment_date, COALESCE(cp.reference, CONCAT('PMT-', cp.id)), CONCAT('Payment received', COALESCE(CONCAT(' · ', cp.details), '')),
                        'payment', cp.amount, cp.currency_id, c.code, cp.exchange_rate, cp.id, 'receipt'
                   FROM customer_payments cp JOIN currencies c ON c.id = cp.currency_id
@@ -62,6 +66,13 @@ final class StatementService
                        COALESCE(fo.farm_invoice_amount, fo.cost_amount) AS amount, fo.currency_id, c.code AS currency, fo.exchange_rate AS rate, o.id AS doc_id, 'farm_order' AS doc
                   FROM farm_orders fo JOIN orders o ON o.id = fo.order_id JOIN customers cu ON cu.id = o.customer_id JOIN currencies c ON c.id = fo.currency_id
                  WHERE fo.farm_id = :id AND fo.status = 'received' AND o.departure_date <= :to
+                UNION ALL
+                SELECT cn.credit_date, cn.credit_note_no, CONCAT('Charged back on credit note', COALESCE(CONCAT(' · ', o.order_no), ''), ' · ', cn.reason),
+                       'credit', SUM(cnl.farm_amount), cnl.farm_currency_id, c.code, cnl.farm_exchange_rate, cn.id, 'credit_note'
+                  FROM credit_note_lines cnl JOIN credit_notes cn ON cn.id = cnl.credit_note_id JOIN currencies c ON c.id = cnl.farm_currency_id
+                  LEFT JOIN orders o ON o.id = cn.order_id
+                 WHERE cnl.farm_id = :id AND cnl.farm_amount > 0 AND cn.status = 'open' AND cn.credit_date <= :to
+                 GROUP BY cn.id, cn.credit_date, cn.credit_note_no, o.order_no, cn.reason, cnl.farm_currency_id, c.code, cnl.farm_exchange_rate
                 UNION ALL
                 SELECT fp.payment_date, COALESCE(fp.reference, CONCAT('PMT-', fp.id)), CONCAT('Payment', COALESCE(CONCAT(' · ', fp.details), '')),
                        'payment', fp.amount, fp.currency_id, c.code, fp.exchange_rate, NULL, NULL
@@ -112,7 +123,7 @@ final class StatementService
             if ($t['kind'] === 'charge') $charges += $amt; else $payments += $amt;
             $lines[] = [
                 'date' => $t['d'], 'ref' => $t['ref'], 'description' => $t['description'],
-                'charge' => $t['kind'] === 'charge' ? round($amt, 2) : null, 'payment' => $t['kind'] === 'payment' ? round($amt, 2) : null,
+                'charge' => $t['kind'] === 'charge' ? round($amt, 2) : null, 'payment' => $t['kind'] !== 'charge' ? round($amt, 2) : null,
                 'original' => (int)$t['currency_id'] !== $currencyId ? $t['currency'] . ' ' . number_format((float)$t['amount'], 2) : null,
                 'balance' => round($balance, 2), 'doc' => $t['doc'], 'doc_id' => $t['doc_id'],
             ];

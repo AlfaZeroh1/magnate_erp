@@ -41,18 +41,24 @@ $multiMark = $isFlowers && count(array_unique(array_map(fn($l) => (string)$l['or
 $short = [];
 if ($isFlowers && $inv['order_id']) {
     $short = DB::all("SELECT v.name AS variety, v.colour, v.image, f.name AS farm, l.name AS length, la.pack_rate,
-                             la.allocated_stems - COALESCE(la.received_stems, 0) AS stems, la.variance_reason AS reason
+                             la.allocated_stems - COALESCE(la.received_stems, 0) AS stems, NULL AS boxes, la.variance_reason AS reason
                         FROM line_allocations la JOIN order_lines ol ON ol.id = la.order_line_id JOIN varieties v ON v.id = ol.variety_id
                         JOIN lengths l ON l.id = ol.length_id JOIN farms f ON f.id = la.farm_id
-                       WHERE ol.order_id = :o AND la.allocated_stems > COALESCE(la.received_stems, 0)
+                       WHERE ol.order_id = :o AND ol.unit = 'stems' AND la.allocated_stems > COALESCE(la.received_stems, 0)
                       UNION ALL
-                      SELECT v.name, v.colour, v.image, NULL, l.name, NULL, ol.stems - COALESCE(SUM(la.allocated_stems), 0), 'Not sourced'
+                      SELECT v.name, v.colour, v.image, f.name, l.name, la.pack_rate,
+                             NULL, COALESCE(la.allocated_boxes, 0) - COALESCE(la.received_boxes, 0), la.variance_reason
+                        FROM line_allocations la JOIN order_lines ol ON ol.id = la.order_line_id JOIN varieties v ON v.id = ol.variety_id
+                        JOIN lengths l ON l.id = ol.length_id JOIN farms f ON f.id = la.farm_id
+                       WHERE ol.order_id = :ob AND ol.unit = 'boxes' AND COALESCE(la.allocated_boxes, 0) > COALESCE(la.received_boxes, 0) + 0.001
+                      UNION ALL
+                      SELECT v.name, v.colour, v.image, NULL, l.name, NULL, ol.stems - COALESCE(SUM(la.allocated_stems), 0), NULL, 'Not sourced'
                         FROM order_lines ol JOIN varieties v ON v.id = ol.variety_id JOIN lengths l ON l.id = ol.length_id
                         LEFT JOIN line_allocations la ON la.order_line_id = ol.id
-                       WHERE ol.order_id = :o2
+                       WHERE ol.order_id = :o2 AND ol.unit = 'stems'
                        GROUP BY ol.id, v.name, v.colour, v.image, l.name, ol.stems
                       HAVING ol.stems - COALESCE(SUM(la.allocated_stems), 0) > 0
-                       ORDER BY variety, length", ['o' => $inv['order_id'], 'o2' => $inv['order_id']]);
+                       ORDER BY variety, length", ['o' => $inv['order_id'], 'ob' => $inv['order_id'], 'o2' => $inv['order_id']]);
 }
 ?>
 <div class="grid">
@@ -107,7 +113,7 @@ if ($isFlowers && $inv['order_id']) {
         <td><?= e($l['colour']) ?></td><td><?= e($l['farm_label'] ?? '') ?></td><td class="r"><?= e($l['length_label']) ?></td>
         <td class="r"><?= qty($l['boxes']) ?></td><td class="r"><?= $l['pack_rate'] !== null ? qty(round((float)$l['pack_rate'])) : '' ?></td><td class="r"><?= qty($l['quantity']) ?></td>
       <?php else: ?><td><?= e($l['description']) ?></td><td class="r"><?= $l['boxes'] ? qty($l['boxes']) : '' ?></td><td class="r"><?= qty($l['quantity']) ?> <?= e($l['unit']) ?></td><?php endif; ?>
-      <td class="r"><?= $isFlowers ? price_fmt($l['unit_price']) : money($l['unit_price']) ?></td><td class="r"><?= money($l['amount']) ?></td>
+      <td class="r"><?= !empty($l['is_sample']) ? 'Sample' : ($isFlowers ? price_fmt($l['unit_price']) : money($l['unit_price'])) ?></td><td class="r"><?= !empty($l['is_sample']) ? 'No charge' : money($l['amount']) ?></td>
     </tr>
   <?php endforeach; ?>
   </tbody>
@@ -121,8 +127,8 @@ if ($isFlowers && $inv['order_id']) {
   <thead><tr><th>Varieties we did not supply</th><th>Colour</th><th>Company</th><th class="r">Stems cm</th><th class="r">Nr. of boxes</th><th class="r">Stems per box</th><th class="r">Total stems</th><th>Reason</th></tr></thead>
   <tbody><?php foreach ($short as $s): ?>
     <tr><td><?= variety_img($s['image'], 20) ?><?= e($s['variety']) ?></td><td><?= e($s['colour']) ?></td><td><?= e($s['farm'] ?: '—') ?></td><td class="r"><?= e($s['length']) ?></td>
-      <td class="r"><?= (float)$s['pack_rate'] > 0 ? qty(round((int)$s['stems'] / (float)$s['pack_rate'], 1)) : '' ?></td><td class="r"><?= (float)$s['pack_rate'] > 0 ? qty($s['pack_rate']) : '' ?></td>
-      <td class="r"><?= qty($s['stems']) ?></td><td class="muted"><?= e($s['reason']) ?></td></tr>
+      <td class="r"><?= $s['boxes'] !== null ? qty($s['boxes']) : ((float)$s['pack_rate'] > 0 ? qty(round((int)$s['stems'] / (float)$s['pack_rate'], 1)) : '') ?></td><td class="r"><?= (float)$s['pack_rate'] > 0 ? qty($s['pack_rate']) : '' ?></td>
+      <td class="r"><?= $s['stems'] !== null ? qty($s['stems']) : ((float)$s['pack_rate'] > 0 ? qty(round((float)$s['boxes'] * (float)$s['pack_rate'])) : '') ?></td><td class="muted"><?= e($s['reason']) ?></td></tr>
   <?php endforeach; ?></tbody>
   <tfoot><tr><td colspan="6">Total not supplied</td><td class="r"><?= qty(array_sum(array_column($short, 'stems'))) ?></td><td></td></tr></tfoot>
 </table>
@@ -149,6 +155,8 @@ if ($charges): ?>
   <div class="grand"><span>Total due<?= $isFlowers && $inv['terms'] ? ' (' . e($inv['terms']) . ')' : '' ?></span><span><?= e($inv['currency']) ?> <?= money($sub + $chargesTotal) ?></span></div>
 </div>
 <?php if ($foreignCharges): ?><div class="words">Charges in other currencies converted at <?= rtrim(rtrim(number_format((float)$inv['exchange_rate'], 6), '0'), '.') ?> <?= e(App\Core\Fx::baseCode()) ?>/<?= e($inv['currency']) ?>.</div><?php endif; ?>
+<?php $cns = DB::all("SELECT credit_note_no, credit_date, total FROM credit_notes WHERE invoice_id = :id AND status = 'open' ORDER BY id", ['id' => $id]);
+if ($cns): ?><div class="note"><strong>Credit notes against this invoice:</strong> <?= e(implode(' · ', array_map(fn($c) => $c['credit_note_no'] . ' (' . fdate($c['credit_date']) . ') ' . $inv['currency'] . ' ' . money($c['total']), $cns))) ?></div><?php endif; ?>
 <?php if ($inv['notes']): ?><div class="note"><?= nl2br(e($inv['notes'])) ?></div><?php endif; ?>
 <?php if ($isFlowers && setting('origin_declaration')): ?><div class="note"><?= e(setting('origin_declaration')) ?><?= $company['pin'] ? ' (Exporter PIN ' . e($company['pin']) . ')' : '' ?></div><?php endif; ?>
 <?php doc_close($company, ['Authorised signature', 'Company stamp'], $banks, (string)setting('invoice_terms')); ?>

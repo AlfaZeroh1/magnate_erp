@@ -83,6 +83,8 @@ final class ResourceApi extends BaseApi
             'order_by' => ['order_by', 'name'], 'box_types' => ['box_types', 'name'], 'varieties' => ['varieties', 'name'],
             'orders' => ['orders', 'order_no'], 'invoices' => ['invoices', 'invoice_no'], 'freight_bookings' => ['freight_bookings', 'booking_no'],
             'roles' => ['roles', 'name'],
+            'fs_airlines' => ['fs_airlines', 'name'], 'fs_destinations' => ['fs_destinations', 'name'], 'fs_commodities' => ['fs_commodities', 'name'],
+            'fs_clients' => ['fs_clients', 'name'], 'fs_shipments' => ['fs_shipments', 'invoice_no'],
         ];
         foreach ($r['fields'] as $key => $f) {
             if (($f['type'] ?? '') !== 'select' || empty($f['source'])) continue;

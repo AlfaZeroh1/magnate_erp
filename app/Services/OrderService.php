@@ -55,14 +55,16 @@ final class OrderService
     /** Lines with nested allocations, one query each (no N+1). */
     public static function lines(int $orderId): array
     {
-        $lines = DB::all("SELECT ol.*, v.name AS variety, v.image AS variety_image, v.colour, pc.name AS category, l.name AS length, ob.name AS order_by
+        $lines = DB::all("SELECT ol.*, v.name AS variety, v.image AS variety_image, v.colour, pc.name AS category, l.name AS length, ob.name AS order_by,
+                                 sb.label AS sample_label, sb.boxes AS sample_boxes, sb.farm_id AS sample_farm_id
                             FROM order_lines ol
                             JOIN varieties v ON v.id = ol.variety_id
                             LEFT JOIN product_categories pc ON pc.id = v.category_id
                             JOIN lengths l ON l.id = ol.length_id
                             LEFT JOIN order_by ob ON ob.id = ol.order_by_id
+                            LEFT JOIN sample_boxes sb ON sb.id = ol.sample_box_id
                            WHERE ol.order_id = :o
-                           ORDER BY v.name, l.sort_order, l.name, ol.id", ['o' => $orderId]);
+                           ORDER BY ol.sample_box_id IS NOT NULL, ol.sample_box_id, v.name, l.sort_order, l.name, ol.id", ['o' => $orderId]);
         $allocs = DB::all("SELECT la.*, f.name AS farm, f.code AS farm_code, cur.code AS currency_code
                              FROM line_allocations la
                              JOIN order_lines ol ON ol.id = la.order_line_id
@@ -73,6 +75,38 @@ final class OrderService
         foreach ($allocs as $a) $by[$a['order_line_id']][] = $a;
         foreach ($lines as &$l) $l['allocations'] = $by[$l['id']] ?? [];
         return $lines;
+    }
+
+    /** Sample boxes on an order with their farm (contents are the order lines that point at them). */
+    public static function samples(int $orderId): array
+    {
+        return DB::all('SELECT sb.*, f.name AS farm, ob.name AS order_by FROM sample_boxes sb JOIN farms f ON f.id = sb.farm_id
+                          LEFT JOIN order_by ob ON ob.id = sb.order_by_id WHERE sb.order_id = :o ORDER BY sb.id', ['o' => $orderId]);
+    }
+
+    /**
+     * Boxes, gross, volumetric and net weight worked out from the boxes received (per farm) and the order's box type.
+     * Volumetric weight per box = length x width x height (cm) / divisor (6000).
+     */
+    public static function weights(array $order): array
+    {
+        $farms = DB::all("SELECT f.name AS farm, SUM(COALESCE(la.received_boxes, la.confirmed_boxes, 0)) AS boxes
+                            FROM line_allocations la JOIN order_lines ol ON ol.id = la.order_line_id JOIN farms f ON f.id = la.farm_id
+                           WHERE ol.order_id = :o GROUP BY f.id, f.name HAVING boxes > 0 ORDER BY f.name", ['o' => $order['id']]);
+        $bt = $order['box_type_id'] ? DB::one('SELECT * FROM box_types WHERE id = :id', ['id' => $order['box_type_id']]) : null;
+        $div = (float)(setting('volumetric_divisor') ?: 6000) ?: 6000;
+        $volPerBox = $bt && $bt['length_cm'] && $bt['width_cm'] && $bt['height_cm'] ? round((float)$bt['length_cm'] * (float)$bt['width_cm'] * (float)$bt['height_cm'] / $div, 2) : null;
+        $grossPerBox = $bt && $bt['gross_kg'] !== null ? (float)$bt['gross_kg'] : null;
+        $netPerBox = (float)(setting('kg_per_box') ?: 15);
+        $boxes = array_sum(array_map(fn($f) => (float)$f['boxes'], $farms));
+        return [
+            'farms' => $farms, 'boxes' => round($boxes, 2), 'divisor' => $div,
+            'box_type' => $bt['name'] ?? null, 'dims' => $bt ? [(float)$bt['length_cm'], (float)$bt['width_cm'], (float)$bt['height_cm']] : null,
+            'vol_per_box' => $volPerBox, 'gross_per_box' => $grossPerBox, 'net_per_box' => $netPerBox,
+            'volume_kg' => $volPerBox !== null ? round($boxes * $volPerBox, 2) : null,
+            'gross_kg' => $grossPerBox !== null ? round($boxes * $grossPerBox, 2) : null,
+            'net_kg' => round($boxes * $netPerBox, 2),
+        ];
     }
 
     public static function farmOrders(int $orderId): array
@@ -173,9 +207,13 @@ final class OrderService
                             FROM customer_other_costs coc JOIN invoices i ON i.id = coc.invoice_id
                            WHERE i.order_id = :o", ['o' => $oid]);
         $expenses = (float)DB::val('SELECT COALESCE(SUM(base_amount),0) FROM expenses WHERE order_id = :o', ['o' => $oid]);
+        // credit notes: what we gave back to the customer, and what we claimed back from farms
+        $cn = DB::one("SELECT COALESCE(SUM(base_total),0) AS cust, COALESCE(SUM(farm_base_total),0) AS farm FROM credit_notes WHERE order_id = :o AND status = 'open'", ['o' => $oid]);
+        $creditBase = (float)$cn['cust'];
+        $farmCreditBase = (float)$cn['farm'];
 
-        $totalRev = $revenueBase + (float)$other['rev'];
-        $totalCost = $farmCostBase + (float)$other['cost'] + $expenses;
+        $totalRev = $revenueBase + (float)$other['rev'] - $creditBase;
+        $totalCost = $farmCostBase - $farmCreditBase + (float)$other['cost'] + $expenses;
         $profit = $totalRev - $totalCost;
 
         return [
@@ -186,6 +224,8 @@ final class OrderService
             'farm_cost_base' => round($farmCostBase, 2),
             'other_cost_base' => round((float)$other['cost'], 2),
             'expenses_base' => round($expenses, 2),
+            'credit_notes_base' => round($creditBase, 2),
+            'farm_credits_base' => round($farmCreditBase, 2),
             'total_revenue_base' => round($totalRev, 2),
             'total_cost_base' => round($totalCost, 2),
             'profit_base' => round($profit, 2),
@@ -212,7 +252,9 @@ final class OrderService
         $n = (int)DB::val('SELECT COUNT(*) FROM order_lines WHERE order_id = :o', ['o' => $order['id']]);
         if ($n === 0) throw new HttpException('Add at least one line before sending to farms.', 422);
         $bad = DB::val("SELECT COUNT(*) FROM order_lines ol
-                         WHERE ol.order_id = :o AND ol.stems <> (SELECT COALESCE(SUM(allocated_stems),0) FROM line_allocations WHERE order_line_id = ol.id)",
+                         WHERE ol.order_id = :o AND CASE WHEN ol.unit = 'boxes'
+                               THEN ROUND(COALESCE(ol.boxes,0), 2) <> ROUND((SELECT COALESCE(SUM(allocated_boxes),0) FROM line_allocations WHERE order_line_id = ol.id), 2)
+                               ELSE ol.stems <> (SELECT COALESCE(SUM(allocated_stems),0) FROM line_allocations WHERE order_line_id = ol.id) END",
             ['o' => $order['id']]);
         if ($bad > 0) throw new HttpException("$bad line(s) are not fully allocated to farms.", 422);
         DB::tx(function () use ($order) {
@@ -227,7 +269,7 @@ final class OrderService
         self::requireStage($order, ['sourcing'], 'complete confirmation');
         $missing = (int)DB::val("SELECT COUNT(*) FROM line_allocations la JOIN order_lines ol ON ol.id = la.order_line_id
                                   WHERE ol.order_id = :o AND la.confirmed_stems IS NULL", ['o' => $order['id']]);
-        if ($missing > 0) throw new HttpException("$missing farm line(s) still have no confirmed quantity. Enter 0 if a farm cannot supply.", 422);
+        if ($missing > 0) throw new HttpException("$missing farm line(s) still have no confirmed stems. Enter 0 if a farm cannot supply; on lines ordered in boxes enter the boxes and the pack rate.", 422);
         DB::tx(function () use ($order) {
             DB::run("UPDATE farm_orders SET status = 'confirmed', confirmed_at = NOW() WHERE order_id = :o AND status IN ('pending','sent')", ['o' => $order['id']]);
             $f = self::financials(array_merge($order, ['stage' => 'confirmed']));
@@ -275,9 +317,12 @@ final class OrderService
 
         return DB::tx(function () use ($order) {
             $no = Seq::next('packing', $order['departure_date']);
+            $w = self::weights($order);
             $id = DB::insert('packing_lists', [
                 'order_id' => $order['id'], 'packing_list_no' => $no, 'consignment_no' => 'GL' . substr($no, 2),
                 'drop_point_id' => $order['drop_point_id'], 'created_by' => Auth::id(),
+                // worked out from the boxes received and the box type; can be corrected on the packing details
+                'gross_weight_kg' => $w['gross_kg'], 'volume_weight_kg' => $w['volume_kg'], 'net_weight_kg' => $w['boxes'] > 0 ? $w['net_kg'] : null,
             ]);
             self::setStage($order, 'packing', "Packing list {$no} created", 'packed_at');
             return $id;
@@ -299,7 +344,7 @@ final class OrderService
         // Invoice on RECEIVED stems at the customer selling price: one line per order line and supplying farm,
         // so the invoice shows variety, colour, company (farm), stem length, boxes and stems per box.
         $lines = DB::all("SELECT ol.id, v.name AS variety, ol.variety_id, v.colour, pc.name AS category, l.name AS length, ob.name AS order_by,
-                                 ol.selling_price, la.farm_id, f.name AS farm,
+                                 ol.selling_price, la.farm_id, f.name AS farm, ol.sample_box_id, sb.label AS sample_label,
                                  SUM(COALESCE(la.received_stems,0)) AS stems, SUM(COALESCE(la.received_boxes,0)) AS boxes
                             FROM order_lines ol
                             JOIN varieties v ON v.id = ol.variety_id
@@ -308,12 +353,16 @@ final class OrderService
                             LEFT JOIN order_by ob ON ob.id = ol.order_by_id
                             JOIN line_allocations la ON la.order_line_id = ol.id
                             JOIN farms f ON f.id = la.farm_id
+                            LEFT JOIN sample_boxes sb ON sb.id = ol.sample_box_id
                            WHERE ol.order_id = :o
-                           GROUP BY ol.id, v.name, ol.variety_id, v.colour, pc.name, l.name, ob.name, ol.selling_price, la.farm_id, f.name, l.sort_order
+                           GROUP BY ol.id, v.name, ol.variety_id, v.colour, pc.name, l.name, ob.name, ol.selling_price, la.farm_id, f.name, l.sort_order, ol.sample_box_id, sb.label
                           HAVING stems > 0
-                           ORDER BY pc.name IS NULL, pc.name, v.name, l.sort_order, f.name", ['o' => $order['id']]);
+                           ORDER BY ol.sample_box_id IS NOT NULL, pc.name IS NULL, pc.name, v.name, l.sort_order, f.name", ['o' => $order['id']]);
         if (!$lines) throw new HttpException('No received stems to invoice.', 422);
-        $zero = array_filter($lines, fn($l) => (float)$l['selling_price'] <= 0);
+        // sample box contents always go out at zero value, whatever price is on the line
+        foreach ($lines as &$l) if ($l['sample_box_id']) $l['selling_price'] = 0;
+        unset($l);
+        $zero = array_filter($lines, fn($l) => !$l['sample_box_id'] && (float)$l['selling_price'] <= 0);
         if ($zero) throw new HttpException('Set a selling price on: ' . implode(', ', array_map(fn($l) => $l['variety'] . ' ' . $l['length'], $zero)), 422);
 
         return DB::tx(function () use ($order, $pl, $lines, $date, $rate, $netWeightKg) {
@@ -334,13 +383,20 @@ final class OrderService
                 DB::insert('invoice_lines', [
                     'invoice_id' => $invId, 'description' => $l['variety'], 'variety_id' => $l['variety_id'],
                     'length_label' => $l['length'], 'order_by_label' => $l['order_by'],
-                    'colour' => $l['colour'], 'category_label' => $l['category'], 'farm_id' => $l['farm_id'], 'farm_label' => $l['farm'],
+                    'colour' => $l['colour'], 'category_label' => $l['sample_box_id'] ? 'Sample box — no charge' : $l['category'], 'farm_id' => $l['farm_id'], 'farm_label' => $l['farm'],
+                    'is_sample' => $l['sample_box_id'] ? 1 : 0,
                     'quantity' => $l['stems'], 'unit' => 'stems', 'boxes' => $l['boxes'],
                     'pack_rate' => (float)$l['boxes'] > 0 ? round((float)$l['stems'] / (float)$l['boxes'], 2) : null,
                     'unit_price' => $l['selling_price'], 'amount' => round((float)$l['stems'] * (float)$l['selling_price'], 2), 'sort_order' => $i,
                 ]);
             }
-            DB::update('packing_lists', ['status' => 'invoiced'] + ($netWeightKg !== null ? ['net_weight_kg' => $netWeightKg] : []), 'id = :id', ['id' => $pl['id']]);
+            $plUpd = ['status' => 'invoiced'] + ($netWeightKg !== null ? ['net_weight_kg' => $netWeightKg] : []);
+            if ($pl['gross_weight_kg'] === null || $pl['volume_weight_kg'] === null) {
+                $w = self::weights($order);
+                if ($pl['gross_weight_kg'] === null && $w['gross_kg'] !== null) $plUpd['gross_weight_kg'] = $w['gross_kg'];
+                if ($pl['volume_weight_kg'] === null && $w['volume_kg'] !== null) $plUpd['volume_weight_kg'] = $w['volume_kg'];
+            }
+            DB::update('packing_lists', $plUpd, 'id = :id', ['id' => $pl['id']]);
             self::setStage($order, 'invoiced', sprintf('Invoice %s issued: %s %s', $no, $order['currency_code'], number_format($total, 2)), 'invoiced_at');
             return $invId;
         });

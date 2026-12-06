@@ -30,7 +30,8 @@ final class InvoicesApi extends BaseApi
         if ($c = $this->req->intOrNull('customer_id')) { $where[] = 'i.bill_to_customer_id = :c'; $p['c'] = $c; }
         return DB::all("SELECT i.id, i.invoice_no, i.kind, i.invoice_date, i.due_date, i.total, i.base_total, i.status, i.boxes,
                                cur.code AS currency, bc.name AS bill_to, c.name AS customer, o.id AS order_id, o.order_no, fb.booking_no,
-                               (SELECT COALESCE(SUM(selling_price),0) FROM customer_other_costs WHERE invoice_id = i.id) AS other_costs
+                               (SELECT COALESCE(SUM(selling_price),0) FROM customer_other_costs WHERE invoice_id = i.id) AS other_costs,
+                               (SELECT COALESCE(SUM(total),0) FROM credit_notes WHERE invoice_id = i.id AND status = 'open') AS credited
                           FROM invoices i
                           JOIN customers bc ON bc.id = i.bill_to_customer_id
                           JOIN customers c ON c.id = i.customer_id
@@ -48,6 +49,9 @@ final class InvoicesApi extends BaseApi
         if ($inv['status'] === 'void') throw new HttpException('Already void.', 409);
         $reason = $this->req->str('reason');
         if ($reason === '') throw HttpException::validation(['reason' => 'Give a reason.'], 'A reason is required to void an invoice.');
+        if (DB::val("SELECT COUNT(*) FROM credit_notes WHERE invoice_id = :id AND status = 'open'", ['id' => $inv['id']]) > 0) {
+            throw new HttpException('This invoice has credit notes. Void them first (Credit Notes page).', 409);
+        }
         if (DB::val('SELECT COUNT(*) FROM customer_other_costs WHERE invoice_id = :id', ['id' => $inv['id']]) > 0) {
             throw new HttpException('Remove the other costs recorded on this invoice first.', 409);
         }

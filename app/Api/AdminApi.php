@@ -14,7 +14,7 @@ use App\Services\Upload;
 final class AdminApi extends BaseApi
 {
     private const SETTING_KEYS = ['company_name', 'company_tagline', 'company_address', 'company_email', 'company_phone', 'company_website', 'company_pin',
-                                  'invoice_terms', 'origin_declaration', 'doc_accent', 'default_origin', 'volumetric_divisor', 'company_email2', 'kg_per_box'];
+                                  'invoice_terms', 'origin_declaration', 'doc_accent', 'default_origin', 'volumetric_divisor', 'company_email2', 'kg_per_box', 'fs_margin_pct', 'fs_origin'];
 
     protected function rules(): array
     {
